@@ -327,6 +327,11 @@ type LoggerConfig struct {
 // SetLogger provides a given logger adapter into BeeLogger with config string.
 // config need to be correct JSON as string: {"interval":360}.
 func (bl *BeeLogger) SetLogger(adapterName string, configs ...string) error {
+	bl.lifecycle.Lock()
+	if bl.closed {
+		bl.lifecycle.Unlock()
+		return fmt.Errorf("logs: logger is closed")
+	}
 	bl.lock.Lock()
 	if !bl.init {
 		bl.outputs = []*nameLogger{}
@@ -334,6 +339,7 @@ func (bl *BeeLogger) SetLogger(adapterName string, configs ...string) error {
 	}
 	err := bl.setLogger(adapterName, configs...)
 	bl.lock.Unlock()
+	bl.lifecycle.Unlock()
 	if err != nil {
 		return err
 	}
@@ -510,16 +516,13 @@ func (bl *BeeLogger) formatJson(when time.Time, span *BeegoTraceSpan, logLevel i
 
 func (bl *BeeLogger) writeMsg(span *BeegoTraceSpan, logLevel int, msg string, v ...interface{}) error {
 	bl.lifecycle.RLock()
-	defer bl.lifecycle.RUnlock()
-	if bl.closed {
+	closed := bl.closed
+	bl.lifecycle.RUnlock()
+	if closed {
 		return fmt.Errorf("logs: logger is closed")
 	}
-	bl.lock.Lock()
-	if !bl.init {
-		bl.setLogger(AdapterConsole)
-	}
-	bl.lock.Unlock()
 
+	// 格式化可能调用用户代码，不能持有生命周期锁。
 	when := time.Now()
 	original := false
 	if bl.formatFunc != nil {
@@ -544,6 +547,17 @@ func (bl *BeeLogger) writeMsg(span *BeegoTraceSpan, logLevel int, msg string, v 
 		msg = message
 		original = false
 	}
+
+	bl.lifecycle.RLock()
+	defer bl.lifecycle.RUnlock()
+	if bl.closed {
+		return fmt.Errorf("logs: logger is closed")
+	}
+	bl.lock.Lock()
+	if !bl.init {
+		bl.setLogger(AdapterConsole)
+	}
+	bl.lock.Unlock()
 	if bl.asynchronous {
 		lm := logMsgPool.Get().(*logMsg)
 		lm.level = logLevel

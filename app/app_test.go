@@ -183,10 +183,14 @@ func TestDestroyWaitsDetachedSession(t *testing.T) {
 	select {
 	case <-destroyed:
 		t.Fatal("shutdown did not wait for detached client")
-	default:
+	case <-time.After(100 * time.Millisecond):
 	}
 	close(rpc.release)
-	<-destroyed
+	select {
+	case <-destroyed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish after releasing detached client")
+	}
 	app.OnDestroy()
 	if rpc.calls.Load() != 1 {
 		t.Fatal("client closed more than once")
@@ -273,13 +277,22 @@ func TestHeartbeatStopJoinsChecks(t *testing.T) {
 	<-entered
 	stopped := make(chan struct{})
 	go func() { h.Stop(); close(stopped) }()
-	<-ctx.Done()
+	// 先等主循环退出，避免把等待主循环误判为等待在途检查。
+	select {
+	case <-h.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat loop did not exit")
+	}
 	select {
 	case <-stopped:
 		t.Fatal("Stop did not join check")
-	default:
+	case <-time.After(100 * time.Millisecond):
 	}
 	close(release)
-	<-stopped
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after releasing check")
+	}
 	h.Stop()
 }

@@ -157,3 +157,42 @@ func TestLoggerLifecycleFullQueue(t *testing.T) {
 		t.Fatal("write deadlock")
 	}
 }
+
+// TestLoggerFormatterCanFlush 验证格式化回调可以同步刷新同一实例。
+func TestLoggerFormatterCanFlush(t *testing.T) {
+	bl := NewLogger(1)
+	bl.init = true
+	bl.outputs = []*nameLogger{{Logger: &lifecycleLogger{}, name: "lifecycle"}}
+	bl.Async()
+	bl.SetFormatFunc(func(_ time.Time, _ *BeegoTraceSpan, _ int, msg string, _ ...interface{}) (string, error) {
+		bl.Flush()
+		return msg, nil
+	})
+	done := make(chan error, 1)
+	go func() { done <- bl.writeMsg(nil, LevelInfo, "formatted") }()
+	select {
+	case err := <-done:
+		bl.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("formatter deadlocked calling Flush")
+	}
+}
+
+// TestLoggerRejectsAdapterAfterClose 验证关闭后不会创建适配器。
+func TestLoggerRejectsAdapterAfterClose(t *testing.T) {
+	const name = "lifecycle-after-close"
+	created := false
+	Register(name, func() Logger {
+		created = true
+		return &lifecycleLogger{}
+	})
+	t.Cleanup(func() { delete(adapters, name) })
+	bl := NewLogger(1)
+	bl.Close()
+	if err := bl.SetLogger(name); err == nil || created {
+		t.Fatalf("SetLogger after Close: err=%v adapter created=%v", err, created)
+	}
+}
