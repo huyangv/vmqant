@@ -134,7 +134,8 @@ func (queue *PackQueue) Flusher() {
 		if queue.w.Buffered() > 0 {
 			if err := queue.w.Flush(); err != nil {
 				queue.writelock.Unlock()
-				break
+				queue.Close(err)
+				return
 			}
 		}
 		queue.writelock.Unlock()
