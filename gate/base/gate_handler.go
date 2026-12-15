@@ -305,7 +305,7 @@ func (h *handler) SendBatch(span log.TraceSpan, SessionidStr string, topic strin
 		}
 		e := agent.(gate.Agent).WriteMsg(topic, body)
 		if e != nil {
-			log.Warning("WriteMsg error: %v", e.Error())
+			log.Warning("MQTT batch failed topic=%.160q bytes=%d: %v", topic, len(body), e)
 		} else {
 			count++
 		}
@@ -317,7 +317,7 @@ func (h *handler) BroadCast(span log.TraceSpan, topic string, body []byte) (int6
 	h.sessions.Range(func(key, agent interface{}) bool {
 		e := agent.(gate.Agent).WriteMsg(topic, body)
 		if e != nil {
-			log.Warning("WriteMsg error:", e.Error())
+			log.Warning("MQTT broadcast failed topic=%.160q bytes=%d: %v", topic, len(body), e)
 		} else {
 			count++
 		}

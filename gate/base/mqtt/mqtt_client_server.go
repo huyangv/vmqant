@@ -16,6 +16,7 @@ package mqtt
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"github.com/huyangv/vmqant/conf"
@@ -52,19 +53,18 @@ func NewClient(conf conf.Mqtt, recover PackRecover, r *bufio.Reader, w *bufio.Wr
 
 // Push the msg and response the heart beat
 func (c *Client) Listen_loop() (e error) {
-	defer func() {
-		if r := recover(); r != nil {
-
-		}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.queue.Flusher()
 	}()
-
-	// Start the write queue
-	go c.queue.Flusher()
-
+	defer func() {
+		c.isStop.Store(true)
+		c.queue.Close(e)
+		<-done
+	}()
 	c.queue.ReadPackInLoop()
-
-	c.isStop.Store(true)
-	return
+	return c.queue.GetError()
 }
 
 // Setting a mqtt pack's id.
@@ -184,6 +184,7 @@ func (c *Client) WriteMsg(topic string, body []byte) error {
 	if c.isStop.Load() {
 		return fmt.Errorf("connection is closed")
 	}
-	pack := GetPubPack(0, 0, c.getOnlineMsgId(), &topic, body)
+	// Callers can reuse their payload as soon as the enqueue returns.
+	pack := GetPubPack(0, 0, c.getOnlineMsgId(), &topic, bytes.Clone(body))
 	return c.queue.WritePack(pack)
 }

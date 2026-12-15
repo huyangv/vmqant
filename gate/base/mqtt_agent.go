@@ -49,7 +49,7 @@ type agent struct {
 	gate                         gate.Gate
 	client                       *mqtt.Client
 	ch                           chan int //控制模块可同时开启的最大协程数
-	isclose                      bool
+	isclose                      atomic.Bool
 	protocol_ok                  bool
 	lock                         sync.Mutex
 	lastStorageHeartbeatDataTime time.Duration //上一次发送存储心跳时间
@@ -70,7 +70,7 @@ func (age *agent) OnInit(gate gate.Gate, conn network.Conn) error {
 	age.gate = gate
 	age.r = bufio.NewReaderSize(conn, gate.Options().BufSize)
 	age.w = bufio.NewWriterSize(conn, gate.Options().BufSize)
-	age.isclose = false
+	age.isclose.Store(false)
 	age.protocol_ok = false
 	age.revNum.Store(0)
 	age.sendNum.Store(0)
@@ -78,7 +78,7 @@ func (age *agent) OnInit(gate gate.Gate, conn network.Conn) error {
 	return nil
 }
 func (age *agent) IsClosed() bool {
-	return age.isclose
+	return age.isclose.Load()
 }
 
 func (age *agent) ProtocolOK() bool {
@@ -180,7 +180,10 @@ func (age *agent) Run() (err error) {
 	age.connTime = time.Now()
 	age.protocol_ok = true
 	age.gate.GetAgentLearner().Connect(age) //发送连接成功的事件
-	c.Listen_loop()                         //开始监听,直到连接中断
+	if err := c.Listen_loop(); errors.Is(err, mqtt.ErrWriteFailed) || errors.Is(err, mqtt.ErrSlowConsumer) {
+		full, failed, slow := mqtt.WriteStats()
+		log.Warning("MQTT session=%s closed: %v (full_buffers=%d write_errors=%d slow_clients=%d)", age.session.GetSessionID(), err, full, failed, slow)
+	}
 	return nil
 }
 
@@ -192,7 +195,7 @@ func (age *agent) OnClose() error {
 			log.Error("agent OnClose panic(%v)\n info:%s", err, string(buff))
 		}
 	}()
-	age.isclose = true
+	age.isclose.Store(true)
 	age.gate.GetAgentLearner().DisConnect(age) //发送连接断开的事件
 	return nil
 }
@@ -222,19 +225,26 @@ func (age *agent) OnRecover(pack *mqtt.Pack) {
 }
 
 func (age *agent) toResult(a *agent, Topic string, Result interface{}, Error string) error {
+	send := func(body []byte) error {
+		err := a.WriteMsg(Topic, body)
+		if err != nil {
+			log.Warning("MQTT reply failed topic=%.160q bytes=%d: %v", Topic, len(body), err)
+		}
+		return err
+	}
 	switch v2 := Result.(type) {
 	case module.ProtocolMarshal:
-		return a.WriteMsg(Topic, v2.GetData())
+		return send(v2.GetData())
 	}
 	b, err := a.module.GetApp().ProtocolMarshal(a.session.TraceId(), Result, Error)
 	if err == "" {
 		if b != nil {
-			return a.WriteMsg(Topic, b.GetData())
+			return send(b.GetData())
 		}
 		return nil
 	}
 	br, _ := a.module.GetApp().ProtocolMarshal(a.session.TraceId(), nil, err)
-	return a.WriteMsg(Topic, br.GetData())
+	return send(br.GetData())
 }
 
 func (age *agent) recoverworker(pack *mqtt.Pack) {
@@ -327,7 +337,8 @@ func (age *agent) recoverworker(pack *mqtt.Pack) {
 					return
 				}
 				args[0] = b
-				ctx, _ := context.WithTimeout(context.TODO(), age.module.GetApp().Options().RPCExpired)
+				ctx, cancel := context.WithTimeout(context.TODO(), age.module.GetApp().Options().RPCExpired)
+				defer cancel()
 				result, e := serverSession.CallArgs(ctx, topics[1], ArgsType, args)
 				toResult(age, *pub.GetTopic(), result, e)
 			} else {

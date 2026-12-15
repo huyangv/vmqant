@@ -18,35 +18,53 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"github.com/huyangv/vmqant/conf"
-	"github.com/huyangv/vmqant/network"
-	"runtime"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/huyangv/vmqant/conf"
+	"github.com/huyangv/vmqant/network"
 )
 
-// Tcp write queue
+// The connection owns one writer. Producers only append to the next batch,
+// so a blocked TCP/WebSocket write cannot hold up SendBatch or BroadCast.
 type PackQueue struct {
-	conf conf.Mqtt
-	// The last error in the tcp connection
-	writeError     error
-	writeErrorLock sync.RWMutex
-	// Notice read the error
-	fch       chan struct{}
-	writelock sync.Mutex
-	recover   func(pAndErr *packAndErr) (err error)
-	// Pack connection
-	r *bufio.Reader
-	w *bufio.Writer
+	conf         conf.Mqtt
+	mu           sync.Mutex
+	pending      []*Pack
+	pendingBytes int
+	ready        chan struct{}
+	writeError   error
+	recover      func(pAndErr *packAndErr) error
+	r            *bufio.Reader
+	w            *bufio.Writer
+	conn         network.Conn
+	alive        atomic.Int32
+	MaxPackSize  int
+	status       atomic.Int32
+}
 
-	conn network.Conn
+// Bound both tiny packets and large pushes. Storage grows on demand. One
+// batch can be in the socket writer and one waiting behind it.
+const (
+	maxBatchPackets = 4096
+	maxBatchBytes   = 4 << 20
+)
 
-	alive atomic.Int32
+var (
+	errDisconnected = errors.New("disconnect")
+	ErrWriteFailed  = errors.New("MQTT write failed")
+	ErrSlowConsumer = errors.New("MQTT pending write limit exceeded")
 
-	MaxPackSize int // mqtt包最大长度
+	fullBufferFlushes atomic.Uint64
+	writeFailures     atomic.Uint64
+	slowDisconnects   atomic.Uint64
+)
 
-	status atomic.Int32
+// WriteStats returns process-wide totals for gateway monitoring.
+func WriteStats() (fullBuffers, failures, slowClients uint64) {
+	return fullBufferFlushes.Load(), writeFailures.Load(), slowDisconnects.Load()
 }
 
 type packAndErr struct {
@@ -88,7 +106,7 @@ func NewPackQueue(conf conf.Mqtt, r *bufio.Reader, w *bufio.Writer, conn network
 		w:           w,
 		conn:        conn,
 		recover:     recover,
-		fch:         make(chan struct{}, 256),
+		ready:       make(chan struct{}, 1),
 	}
 	queue.alive.Store(int32(alive))
 	queue.status.Store(CONNECTED)
@@ -99,82 +117,103 @@ func (queue *PackQueue) isConnected() bool {
 	return queue.status.Load() == CONNECTED
 }
 
-func (queue *PackQueue) getWriteError() error {
-	queue.writeErrorLock.RLock()
-	defer queue.writeErrorLock.RUnlock()
+func (queue *PackQueue) GetError() error {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
 	return queue.writeError
 }
 
-func (queue *PackQueue) setWriteError(err error) {
-	queue.writeErrorLock.Lock()
-	defer queue.writeErrorLock.Unlock()
-	queue.writeError = err
+func (queue *PackQueue) readTimeout() time.Duration {
+	if alive := queue.alive.Load(); alive > 0 {
+		return min(60, max(10, time.Duration(alive)*3)) * time.Second
+	}
+	return 90 * time.Second
 }
 
-func (queue *PackQueue) GetError() error {
-	return queue.getWriteError()
-}
-
-func (queue *PackQueue) getAlive() int {
-	return int(queue.alive.Load())
-}
-
-// Get a read pack queue
-// Only call once
-func (queue *PackQueue) Flusher() {
-	for queue.isConnected() {
-		if _, ok := <-queue.fch; !ok {
-			break
+// A received ping must not extend the deadline of a write already in progress.
+func (queue *PackQueue) writeBatch(batch []*Pack) error {
+	timeout := queue.readTimeout()
+	if n := queue.conf.WriteTimeout; n > 0 {
+		timeout = min(timeout, time.Duration(n)*time.Second)
+	}
+	if queue.conn != nil {
+		if err := queue.conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return err
 		}
-		queue.writelock.Lock()
+	}
+	for _, pack := range batch {
 		if !queue.isConnected() {
-			queue.writelock.Unlock()
-			break
+			return errDisconnected
 		}
-		if queue.w.Buffered() > 0 {
-			if err := queue.w.Flush(); err != nil {
-				queue.writelock.Unlock()
-				break
-			}
+		// WriteByte on the next header automatically flushes an exact fill.
+		if queue.w.Available() == 0 {
+			fullBufferFlushes.Add(1)
 		}
-		queue.writelock.Unlock()
+		if err := DelayWritePack(pack, queue.w); err != nil {
+			return err
+		}
 	}
-	//log.Info("flusher_loop Groutine will esc.")
+	return queue.w.Flush()
 }
 
-// Write a pack , and get the last error
-func (queue *PackQueue) WritePack(pack *Pack) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			buf := make([]byte, 1024)
-			l := runtime.Stack(buf, false)
-			errstr := string(buf[:l])
-			err = fmt.Errorf("WritePack error %v", errstr)
-			queue.Close(err)
+// Flusher is the only goroutine using w after the MQTT handshake.
+func (queue *PackQueue) Flusher() {
+	var batch []*Pack
+	for range queue.ready {
+		queue.mu.Lock()
+		if !queue.isConnected() {
+			queue.mu.Unlock()
+			return
 		}
-	}()
-	queue.writelock.Lock()
+		batch, queue.pending = queue.pending, batch[:0]
+		queue.pendingBytes = 0
+		queue.mu.Unlock()
+
+		if err := queue.writeBatch(batch); err != nil {
+			if queue.stop(fmt.Errorf("%w (%d packets, last %s): %w", ErrWriteFailed, len(batch), packetSummary(batch[len(batch)-1]), err)) {
+				writeFailures.Add(1)
+				queue.closeConn()
+			}
+			return
+		}
+		clear(batch)
+	}
+}
+
+func packetSummary(pack *Pack) string {
+	if pub, ok := pack.variable.(*Publish); ok {
+		return fmt.Sprintf("topic=%.160q bytes=%d", *pub.topic_name, len(pub.msg))
+	}
+	return fmt.Sprintf("type=%d", pack.msg_type)
+}
+
+// WritePack transfers ownership of an outbound packet to the writer. No socket
+// operations occur under mu. One wakeup covers every packet in the next batch.
+func (queue *PackQueue) WritePack(pack *Pack) error {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
 	if !queue.isConnected() {
-		queue.writelock.Unlock()
-		return errors.New("disconnect")
+		return errDisconnected
 	}
-	if writeError := queue.getWriteError(); writeError != nil {
-		queue.writelock.Unlock()
-		return writeError
+	size := 0
+	if pub, ok := pack.variable.(*Publish); ok {
+		size = len(*pub.topic_name) + len(pub.msg)
 	}
-	if queue.w.Available() <= 0 {
-		queue.writelock.Unlock()
-		return fmt.Errorf("bufio.Writer is full")
+	if len(queue.pending) >= maxBatchPackets || size > maxBatchBytes-queue.pendingBytes {
+		err := fmt.Errorf("%w: %d packets, %d bytes, %s", ErrSlowConsumer, len(queue.pending), queue.pendingBytes, packetSummary(pack))
+		queue.stopLocked(err)
+		slowDisconnects.Add(1)
+		// Closing a WebSocket may itself wait on a stalled writer. Only the
+		// first failing enqueue schedules a close, never one goroutine per push.
+		go queue.closeConn()
+		return err
 	}
-	err = DelayWritePack(pack, queue.w)
-	queue.writelock.Unlock()
-	queue.fch <- struct{}{}
-	if err != nil {
-		// Tell listener the error
-		// Notice the read
-		queue.Close(err)
+	queue.pending = append(queue.pending, pack)
+	queue.pendingBytes += size
+	if len(queue.pending) == 1 {
+		queue.ready <- struct{}{}
 	}
-	return err
+	return nil
 }
 
 func (queue *PackQueue) SetAlive(alive int) error {
@@ -186,24 +225,14 @@ func (queue *PackQueue) SetAlive(alive int) error {
 	return nil
 }
 
-// Get a read pack queue
-// Only call once
+// ReadPackInLoop is the only reader for this connection.
 func (queue *PackQueue) ReadPackInLoop() {
-	// defer recover()
 	p := new(packAndErr)
 loop:
 	for queue.isConnected() {
-		alive := queue.getAlive()
-		if alive > 0 {
-			timeout := int(float64(alive) * 3)
-			if timeout > 60 {
-				timeout = 60
-			} else if timeout < 10 {
-				timeout = 10
-			}
-			queue.conn.SetDeadline(time.Now().Add(time.Second * time.Duration(timeout)))
-		} else {
-			queue.conn.SetDeadline(time.Now().Add(time.Second * 90))
+		if err := queue.conn.SetReadDeadline(time.Now().Add(queue.readTimeout())); err != nil {
+			queue.Close(err)
+			return
 		}
 		p.pack, p.err = ReadPack(queue.r, queue.MaxPackSize)
 		if p.err != nil {
@@ -218,26 +247,40 @@ loop:
 		p = new(packAndErr)
 	}
 
-	//log.Info("read_loop Groutine will esc.")
-}
-func (queue *PackQueue) CloseFch() {
-	defer func() {
-		if recover() != nil {
-			// close(ch) panic occur
-		}
-	}()
-
-	close(queue.fch) // panic if ch is closed
 }
 
-// Close the all of queue's channels
-func (queue *PackQueue) Close(err error) error {
-	queue.setWriteError(err)
-	queue.CloseFch()
+// Closing ready and enqueueing are serialized. Preserve the first error when
+// closing the transport also wakes a reader or a writer with a secondary error.
+func (queue *PackQueue) stopLocked(err error) {
 	queue.status.Store(CLOSED)
+	queue.writeError = err
+	queue.pending = nil
+	close(queue.ready)
+}
+
+func (queue *PackQueue) stop(err error) bool {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	if !queue.isConnected() {
+		return false
+	}
+	queue.stopLocked(err)
+	return true
+}
+
+func (queue *PackQueue) closeConn() {
 	if queue.conn != nil {
-		//再关闭一下,防止文件描述符发生泄漏
-		queue.conn.Close()
+		// TCPConn.Close and WebSocket close frames can wait for an active write.
+		_ = queue.conn.SetWriteDeadline(time.Now())
+		_ = queue.conn.Close()
+	}
+}
+
+func (queue *PackQueue) CloseFch() { _ = queue.Close(net.ErrClosed) }
+
+func (queue *PackQueue) Close(err error) error {
+	if queue.stop(err) {
+		queue.closeConn()
 	}
 	return nil
 }

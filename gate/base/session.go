@@ -82,6 +82,8 @@ func (sesid *sessionagent) GetIP() string {
 }
 
 func (sesid *sessionagent) GetTopic() string {
+	sesid.lock.RLock()
+	defer sesid.lock.RUnlock()
 	return sesid.session.GetTopic()
 }
 
@@ -165,6 +167,8 @@ func (sesid *sessionagent) SetIP(ip string) {
 	sesid.session.IP = ip
 }
 func (sesid *sessionagent) SetTopic(topic string) {
+	sesid.lock.Lock()
+	defer sesid.lock.Unlock()
 	sesid.session.Topic = topic
 }
 func (sesid *sessionagent) SetNetwork(network string) {
@@ -231,7 +235,7 @@ func (sesid *sessionagent) updateMap(s map[string]interface{}) error {
 		sesid.session.IP = IP.(string)
 	}
 	if topic, ok := s["Topic"]; ok {
-		sesid.session.Topic = topic.(string)
+		sesid.SetTopic(topic.(string))
 	}
 	Network := s["Network"]
 	if Network != nil {
@@ -259,7 +263,7 @@ func (sesid *sessionagent) update(s gate.Session) error {
 	sesid.session.UserId = Userid
 	IP := s.GetIP()
 	sesid.session.IP = IP
-	sesid.session.Topic = s.GetTopic()
+	sesid.SetTopic(s.GetTopic())
 	Network := s.GetNetwork()
 	sesid.session.Network = Network
 	Sessionid := s.GetSessionID()

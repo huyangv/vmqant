@@ -56,6 +56,7 @@ func TestSessionagent_Serializable(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() { //開一個協程寫map
+		defer wg.Done()
 		for j := 0; j < 1000000; j++ {
 			_session := session.Clone()
 			session.Serializable()
@@ -66,7 +67,8 @@ func TestSessionagent_Serializable(t *testing.T) {
 			_session.Serializable()
 			a, ok := session.Load("a")
 			if a != "a" || ok != true {
-				t.Fatalf("Load error: %v", err)
+				t.Errorf("Load(a) = %q, %t", a, ok)
+				return
 			}
 			cs := session.CloneSettings()
 			for k, v := range settings {
@@ -77,7 +79,6 @@ func TestSessionagent_Serializable(t *testing.T) {
 				}
 			}
 		}
-		wg.Done()
 	}()
 	wg.Add(1)
 	go func() { //開一個協程讀map

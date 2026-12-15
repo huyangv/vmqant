@@ -39,7 +39,7 @@ type WSConn struct {
 	io.Writer //Write(p []byte) (n int, err error)
 	sync.Mutex
 	conn      *websocket.Conn
-	closeFlag bool
+	closeOnce sync.Once
 }
 
 func newWSConn(conn *websocket.Conn) *WSConn {
@@ -48,30 +48,14 @@ func newWSConn(conn *websocket.Conn) *WSConn {
 	return wsConn
 }
 
-func (wsConn *WSConn) doDestroy() {
-	wsConn.conn.Close()
-	if !wsConn.closeFlag {
-		wsConn.closeFlag = true
-	}
-}
+func (wsConn *WSConn) doDestroy() { _ = wsConn.Close() }
 
-// Destroy 注销连接
-func (wsConn *WSConn) Destroy() {
-	//wsConn.Lock()
-	//defer wsConn.Unlock()
+func (wsConn *WSConn) Destroy() { wsConn.doDestroy() }
 
-	wsConn.doDestroy()
-}
-
-// Close 关闭连接
-func (wsConn *WSConn) Close() error {
-	//wsConn.Lock()
-	//defer wsConn.Unlock()
-	if wsConn.closeFlag {
-		return nil
-	}
-	wsConn.closeFlag = true
-	return wsConn.conn.Close()
+// The listener, reader and writer can all notice a disconnect concurrently.
+func (wsConn *WSConn) Close() (err error) {
+	wsConn.closeOnce.Do(func() { err = wsConn.conn.Close() })
+	return err
 }
 
 // Write Write
