@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,6 +50,49 @@ func testAppConn(t *testing.T) *nats.Conn {
 	}
 	t.Fatal(err)
 	return nil
+}
+
+// TestAppSingleNATSConnection 验证连续发布复用同一个连接，关服时由应用关闭。
+func TestAppSingleNATSConnection(t *testing.T) {
+	nc := testAppConn(t)
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "server.json")
+	if err := os.WriteFile(conf, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(module.Nats(nc), module.Parse(false), module.ProcessID("test"),
+		module.WorkDir("."), module.Configure(conf), module.LogDir(dir), module.BILogDir(dir))
+	t.Cleanup(func() { _ = app.OnDestroy() })
+
+	sub, err := nc.SubscribeSync(nats.NewInbox())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 100
+	for i := 0; i < count; i++ {
+		conn := app.Transport()
+		if conn != nc {
+			t.Fatalf("publish %d switched NATS connection", i)
+		}
+		if err := conn.Publish(sub.Subject, []byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < count; i++ {
+		msg, err := sub.NextMsg(2 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(msg.Data) != 1 || msg.Data[0] != byte(i) {
+			t.Fatalf("message %d received %v", i, msg.Data)
+		}
+	}
+	if err := app.OnDestroy(); err != nil {
+		t.Fatal(err)
+	}
+	if !nc.IsClosed() {
+		t.Fatal("NATS connection still open after shutdown")
+	}
 }
 
 type lifecycleSelector struct {
