@@ -118,23 +118,11 @@ func (age *agent) Run() (err error) {
 		age.Close()
 
 	}()
-	go func() {
-		defer func() {
-			if err := recover(); err != nil {
-				buff := make([]byte, 1024)
-				runtime.Stack(buff, false)
-				log.Error("OverTime panic(%v)\n info:%s", err, string(buff))
-			}
-		}()
-		select {
-		case <-time.After(age.gate.Options().OverTime):
-			if age.GetSession() == nil {
-				//超过一段时间还没有建立mqtt连接则直接关闭网络连接
-				age.Close()
-			}
-
-		}
-	}()
+	// Bound both CONNECT and CONNACK without a timer reading age.session
+	// concurrently with initialization. The queue owns deadlines after login.
+	if err = age.conn.SetDeadline(time.Now().Add(age.gate.Options().OverTime)); err != nil {
+		return err
+	}
 
 	//握手协议
 	var pack *mqtt.Pack
@@ -177,6 +165,9 @@ func (age *agent) Run() (err error) {
 		log.Error("ConnAckPack error %v", err.Error())
 		return
 	}
+	if err = age.conn.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
 	age.connTime = time.Now()
 	age.protocol_ok = true
 	age.gate.GetAgentLearner().Connect(age) //发送连接成功的事件
@@ -216,6 +207,11 @@ func (age *agent) ConnTime() time.Time {
 func (age *agent) OnRecover(pack *mqtt.Pack) {
 	err := age.Wait()
 	if err != nil {
+		// The MQTT client has already handled control frames. Only a
+		// PUBLISH has an application topic to receive a busy response.
+		if pack.GetType() != mqtt.PUBLISH {
+			return
+		}
 		log.Error("Gate OnRecover error [%v]", err)
 		pub := pack.GetVariable().(*mqtt.Publish)
 		age.toResult(age, *pub.GetTopic(), nil, err.Error())
