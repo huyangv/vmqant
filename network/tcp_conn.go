@@ -77,8 +77,12 @@ func (tcpConn *TCPConn) Close() error {
 func (tcpConn *TCPConn) Write(b []byte) (n int, err error) {
 	tcpConn.Lock()
 	defer tcpConn.Unlock()
-	if tcpConn.closeFlag || b == nil {
-		return
+	if tcpConn.closeFlag {
+		// A direct write from bufio.Writer retries (0, nil) indefinitely.
+		return 0, net.ErrClosed
+	}
+	if len(b) == 0 {
+		return 0, nil
 	}
 
 	return tcpConn.conn.Write(b)

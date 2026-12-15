@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//      http://www.apache.org/licenses/LICENSE-2.0
+//	http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,10 +15,52 @@ package basegate
 
 import (
 	"fmt"
-	"google.golang.org/protobuf/proto"
+	"maps"
 	"sync"
 	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
 )
+
+func TestSettingsRangeReentrant(t *testing.T) {
+	s, err := NewSessionByMap(nil, map[string]interface{}{
+		"Topic": "original", "Settings": map[string]string{"a": "1", "b": "2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	seen := make(map[string]string)
+	var topic string
+	go func() {
+		defer close(done)
+		s.SettingsRange(func(k, v string) bool {
+			if len(seen) == 0 {
+				topic = s.GetTopic()
+				s.SetTopic("changed")
+				s.SetSettings(map[string]string{"c": "3"})
+			}
+			seen[k] = v
+			return true
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session callback deadlocked")
+	}
+	if topic != "original" || s.GetTopic() != "changed" || !maps.Equal(seen, map[string]string{"a": "1", "b": "2"}) ||
+		!maps.Equal(s.CloneSettings(), map[string]string{"c": "3"}) {
+		t.Fatalf("unexpected snapshot or session updates: %q %q %v %v", topic, s.GetTopic(), seen, s.CloneSettings())
+	}
+	s.SetSettings(seen)
+	calls := 0
+	s.SettingsRange(func(string, string) bool { calls++; return false })
+	if calls != 1 {
+		t.Fatalf("callback invoked %d times after early stop", calls)
+	}
+}
 
 func TestSession(t *testing.T) {
 	session := &SessionImp{ // 使用辅助函数设置域的值

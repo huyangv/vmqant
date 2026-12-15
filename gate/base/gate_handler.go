@@ -20,6 +20,7 @@ import (
 	"runtime"
 
 	"github.com/huyangv/vmqant/gate"
+	"github.com/huyangv/vmqant/gate/base/mqtt"
 	"github.com/huyangv/vmqant/log"
 	"github.com/pkg/errors"
 	"strings"
@@ -298,31 +299,49 @@ func (h *handler) Send(span log.TraceSpan, Sessionid string, topic string, body 
 func (h *handler) SendBatch(span log.TraceSpan, SessionidStr string, topic string, body []byte) (int64, string) {
 	sessionids := strings.Split(SessionidStr, ",")
 	var count int64 = 0
+	var oversized bool
 	for _, sessionid := range sessionids {
 		agent, ok := h.sessions.Load(sessionid)
 		if !ok || agent == nil {
 			continue
 		}
 		e := agent.(gate.Agent).WriteMsg(topic, body)
-		if e != nil {
+		if errors.Is(e, mqtt.ErrPacketTooLarge) {
+			oversized = true
+		} else if e != nil {
 			log.Warning("MQTT batch failed topic=%.160q bytes=%d: %v", topic, len(body), e)
 		} else {
 			count++
 		}
 	}
-	return count, ""
+	return fanoutResult(count, oversized, topic, len(body))
 }
 func (h *handler) BroadCast(span log.TraceSpan, topic string, body []byte) (int64, string) {
 	var count int64 = 0
+	var oversized bool
 	h.sessions.Range(func(key, agent interface{}) bool {
 		e := agent.(gate.Agent).WriteMsg(topic, body)
-		if e != nil {
+		if errors.Is(e, mqtt.ErrPacketTooLarge) {
+			oversized = true
+		} else if e != nil {
 			log.Warning("MQTT broadcast failed topic=%.160q bytes=%d: %v", topic, len(body), e)
 		} else {
 			count++
 		}
 		return true
 	})
+	return fanoutResult(count, oversized, topic, len(body))
+}
+
+// Report an oversized broadcast once. A per-session send hook may still have
+// produced a valid message for some recipients, so preserve partial counts.
+func fanoutResult(count int64, oversized bool, topic string, size int) (int64, string) {
+	if oversized {
+		log.Warning("MQTT fanout rejected oversized publish topic=%.160q bytes=%d", topic, size)
+		if count == 0 {
+			return 0, mqtt.ErrPacketTooLarge.Error()
+		}
+	}
 	return count, ""
 }
 

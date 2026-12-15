@@ -128,14 +128,9 @@ func (sesid *sessionagent) GetServerId() string {
 }
 
 func (sesid *sessionagent) SettingsRange(f func(k, v string) bool) {
-	sesid.lock.Lock()
-	defer sesid.lock.Unlock()
-	if sesid.session.GetSettings() == nil {
-		return
-	}
-	for k, v := range sesid.session.GetSettings() {
-		c := f(k, v)
-		if c == false {
+	// Callbacks may read or update this session. Never invoke them under lock.
+	for k, v := range sesid.CloneSettings() {
+		if !f(k, v) {
 			return
 		}
 	}
@@ -200,9 +195,9 @@ func (sesid *sessionagent) SetSettings(settings map[string]string) {
 	sesid.lock.Unlock()
 }
 func (sesid *sessionagent) CloneSettings() map[string]string {
-	sesid.lock.Lock()
-	defer sesid.lock.Unlock()
-	tmp := map[string]string{}
+	sesid.lock.RLock()
+	defer sesid.lock.RUnlock()
+	tmp := make(map[string]string, len(sesid.session.Settings))
 	for k, v := range sesid.session.Settings {
 		tmp[k] = v
 	}
@@ -270,11 +265,7 @@ func (sesid *sessionagent) update(s gate.Session) error {
 	sesid.session.SessionId = Sessionid
 	Serverid := s.GetServerID()
 	sesid.session.ServerId = Serverid
-	Settings := map[string]string{}
-	s.SettingsRange(func(k, v string) bool {
-		Settings[k] = v
-		return true
-	})
+	Settings := s.CloneSettings()
 	sesid.lock.Lock()
 	sesid.session.Settings = Settings
 	sesid.lock.Unlock()

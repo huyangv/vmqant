@@ -184,6 +184,10 @@ func (c *Client) WriteMsg(topic string, body []byte) error {
 	if c.isStop.Load() {
 		return fmt.Errorf("connection is closed")
 	}
+	// Reject before copying the payload for each recipient of a broadcast.
+	if len(topic) > maxBatchBytes-len(body) {
+		return ErrPacketTooLarge
+	}
 	// Callers can reuse their payload as soon as the enqueue returns.
 	pack := GetPubPack(0, 0, c.getOnlineMsgId(), &topic, bytes.Clone(body))
 	return c.queue.WritePack(pack)

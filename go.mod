@@ -4,6 +4,7 @@ go 1.24
 
 require (
 	github.com/belogik/goes v0.0.0-20151229125003-e54d722c3aff
+	github.com/gorilla/websocket v1.4.1
 	github.com/hashicorp/consul/api v1.31.2
 	github.com/json-iterator/go v1.1.9
 	github.com/mitchellh/hashstructure v1.0.0
@@ -31,7 +32,6 @@ require (
 	github.com/golang/groupcache v0.0.0-20190702054246-869f871628b6 // indirect
 	github.com/golang/protobuf v1.5.0 // indirect
 	github.com/google/uuid v1.0.0 // indirect
-	github.com/gorilla/websocket v1.4.1 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware v1.1.0 // indirect
 	github.com/grpc-ecosystem/go-grpc-prometheus v1.2.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway v1.11.2 // indirect

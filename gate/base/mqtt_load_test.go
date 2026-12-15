@@ -249,5 +249,6 @@ func runGatewayLoad(t *testing.T, slow, timeout int) {
 		}
 	}
 	p99 := func(v []time.Duration) time.Duration { slices.Sort(v); return v[len(v)*99/100].Round(time.Microsecond) }
-	t.Logf("healthy=%d slow_closed=%d pushes=%d replies=%d dispatch_p99=%s push_p99=%s reply_p99=%s elapsed=%s", loadPeers, slow, len(pushes), len(replies), p99(dispatch), p99(pushes), p99(replies), time.Since(start).Round(time.Millisecond))
+	// A single blocked fanout may be invisible in P99.
+	t.Logf("healthy=%d slow_closed=%d pushes=%d replies=%d dispatch_p99=%s push_p99=%s reply_p99=%s max_dispatch=%s max_push=%s elapsed=%s", loadPeers, slow, len(pushes), len(replies), p99(dispatch), p99(pushes), p99(replies), slices.Max(dispatch), slices.Max(pushes), time.Since(start).Round(time.Millisecond))
 }

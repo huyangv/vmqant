@@ -37,6 +37,49 @@ type batchPeer struct {
 
 func (p batchPeer) WriteMsg(route string, data []byte) error { return p.write(route, data) }
 
+func TestOversizedFanoutKeepsHealthyPeers(t *testing.T) {
+	h := NewGateHandler(nil)
+	readers := make(map[string]*bufio.Reader)
+	for _, id := range []string{"tcp", "ws"} {
+		server, peer := loadSocket(t, id == "ws", false)
+		if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		conn := &stalledConn{socket: server, writing: make(chan struct{})}
+		c := mqtt.NewClient(conf.Mqtt{}, nil, bufio.NewReader(server), bufio.NewWriterSize(conn, 2048), conn, 45, 65535)
+		h.sessions.Store(id, batchPeer{write: c.WriteMsg})
+		readers[id] = bufio.NewReader(peer)
+		done := make(chan struct{})
+		go func() { defer close(done); c.Listen_loop() }()
+		t.Cleanup(func() {
+			peer.Close()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Errorf("%s listener stuck", id)
+			}
+		})
+	}
+	large := make([]byte, 4<<20)
+	for _, send := range []func([]byte) (int64, string){
+		func(body []byte) (int64, string) { return h.SendBatch(nil, "tcp,ws", "game/world", body) },
+		func(body []byte) (int64, string) { return h.BroadCast(nil, "game/world", body) },
+	} {
+		if n, err := send(large); n != 0 || err != mqtt.ErrPacketTooLarge.Error() {
+			t.Fatalf("oversized: n=%d err=%s", n, err)
+		}
+		if n, err := send([]byte("ok")); n != 2 || err != "" {
+			t.Fatalf("follow-up: n=%d err=%s", n, err)
+		}
+		for id, r := range readers {
+			p, err := mqtt.ReadPack(r, 65535)
+			if err != nil || string(p.GetVariable().(*mqtt.Publish).GetMsg()) != "ok" {
+				t.Fatalf("%s follow-up: %v", id, err)
+			}
+		}
+	}
+}
+
 func TestSlowPeerDoesNotBlockBroadcast(t *testing.T) {
 	a, b := net.Pipe()
 	slow := &stalledConn{socket: a, writing: make(chan struct{})}

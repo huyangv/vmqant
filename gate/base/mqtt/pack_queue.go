@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,10 @@ type PackQueue struct {
 	alive        atomic.Int32
 	MaxPackSize  int
 	status       atomic.Int32
+
+	// Serialize deadline changes only. Never hold this lock across socket I/O.
+	deadlineMu sync.Mutex
+	writing    bool
 }
 
 // Bound both tiny packets and large pushes. Storage grows on demand. One
@@ -53,9 +58,10 @@ const (
 )
 
 var (
-	errDisconnected = errors.New("disconnect")
-	ErrWriteFailed  = errors.New("MQTT write failed")
-	ErrSlowConsumer = errors.New("MQTT pending write limit exceeded")
+	errDisconnected   = errors.New("disconnect")
+	ErrWriteFailed    = errors.New("MQTT write failed")
+	ErrSlowConsumer   = errors.New("MQTT pending write limit exceeded")
+	ErrPacketTooLarge = fmt.Errorf("MQTT publish topic and payload exceed %d bytes", maxBatchBytes)
 
 	fullBufferFlushes atomic.Uint64
 	writeFailures     atomic.Uint64
@@ -130,16 +136,41 @@ func (queue *PackQueue) readTimeout() time.Duration {
 	return 90 * time.Second
 }
 
-// A received ping must not extend the deadline of a write already in progress.
-func (queue *PackQueue) writeBatch(batch []*Pack) error {
+// x/net/websocket sends Pong from Read. While idle, allow control frames for
+// the duration of the current read, without extending a blocked MQTT write.
+func (queue *PackQueue) beginRead() error {
+	deadline := time.Now().Add(queue.readTimeout())
+	if err := queue.conn.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	queue.deadlineMu.Lock()
+	defer queue.deadlineMu.Unlock()
+	if queue.writing || !queue.isConnected() {
+		return nil
+	}
+	return queue.conn.SetWriteDeadline(deadline)
+}
+
+func (queue *PackQueue) setWriting(active bool) error {
+	if queue.conn == nil {
+		return nil
+	}
+	queue.deadlineMu.Lock()
+	defer queue.deadlineMu.Unlock()
+	if !queue.isConnected() {
+		return errDisconnected
+	}
+	queue.writing = active
 	timeout := queue.readTimeout()
-	if n := queue.conf.WriteTimeout; n > 0 {
+	if n := queue.conf.WriteTimeout; active && n > 0 {
 		timeout = min(timeout, time.Duration(n)*time.Second)
 	}
-	if queue.conn != nil {
-		if err := queue.conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-			return err
-		}
+	return queue.conn.SetWriteDeadline(time.Now().Add(timeout))
+}
+
+func (queue *PackQueue) writeBatch(batch []*Pack) error {
+	if err := queue.setWriting(true); err != nil {
+		return err
 	}
 	for _, pack := range batch {
 		if !queue.isConnected() {
@@ -153,7 +184,10 @@ func (queue *PackQueue) writeBatch(batch []*Pack) error {
 			return err
 		}
 	}
-	return queue.w.Flush()
+	if err := queue.w.Flush(); err != nil {
+		return err
+	}
+	return queue.setWriting(false)
 }
 
 // Flusher is the only goroutine using w after the MQTT handshake.
@@ -172,7 +206,7 @@ func (queue *PackQueue) Flusher() {
 		if err := queue.writeBatch(batch); err != nil {
 			if queue.stop(fmt.Errorf("%w (%d packets, last %s): %w", ErrWriteFailed, len(batch), packetSummary(batch[len(batch)-1]), err)) {
 				writeFailures.Add(1)
-				queue.closeConn()
+				queue.closeConn(err)
 			}
 			return
 		}
@@ -198,6 +232,9 @@ func (queue *PackQueue) WritePack(pack *Pack) error {
 	size := 0
 	if pub, ok := pack.variable.(*Publish); ok {
 		size = len(*pub.topic_name) + len(pub.msg)
+		if size > maxBatchBytes {
+			return ErrPacketTooLarge
+		}
 	}
 	if len(queue.pending) >= maxBatchPackets || size > maxBatchBytes-queue.pendingBytes {
 		err := fmt.Errorf("%w: %d packets, %d bytes, %s", ErrSlowConsumer, len(queue.pending), queue.pendingBytes, packetSummary(pack))
@@ -205,7 +242,7 @@ func (queue *PackQueue) WritePack(pack *Pack) error {
 		slowDisconnects.Add(1)
 		// Closing a WebSocket may itself wait on a stalled writer. Only the
 		// first failing enqueue schedules a close, never one goroutine per push.
-		go queue.closeConn()
+		go queue.closeConn(err)
 		return err
 	}
 	queue.pending = append(queue.pending, pack)
@@ -230,7 +267,7 @@ func (queue *PackQueue) ReadPackInLoop() {
 	p := new(packAndErr)
 loop:
 	for queue.isConnected() {
-		if err := queue.conn.SetReadDeadline(time.Now().Add(queue.readTimeout())); err != nil {
+		if err := queue.beginRead(); err != nil {
 			queue.Close(err)
 			return
 		}
@@ -268,10 +305,17 @@ func (queue *PackQueue) stop(err error) bool {
 	return true
 }
 
-func (queue *PackQueue) closeConn() {
+func (queue *PackQueue) closeConn(cause error) {
 	if queue.conn != nil {
-		// TCPConn.Close and WebSocket close frames can wait for an active write.
-		_ = queue.conn.SetWriteDeadline(time.Now())
+		// A peer's WebSocket Close frame is reported as EOF. Allow a bounded
+		// reply, but interrupt a failed or overloaded writer immediately.
+		deadline := time.Now()
+		if cause == nil || errors.Is(cause, io.EOF) {
+			deadline = deadline.Add(250 * time.Millisecond)
+		}
+		queue.deadlineMu.Lock()
+		_ = queue.conn.SetWriteDeadline(deadline)
+		queue.deadlineMu.Unlock()
 		_ = queue.conn.Close()
 	}
 }
@@ -280,7 +324,7 @@ func (queue *PackQueue) CloseFch() { _ = queue.Close(net.ErrClosed) }
 
 func (queue *PackQueue) Close(err error) error {
 	if queue.stop(err) {
-		queue.closeConn()
+		queue.closeConn(err)
 	}
 	return nil
 }

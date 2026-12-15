@@ -147,6 +147,37 @@ func TestSlowConsumerLimits(t *testing.T) {
 	}
 }
 
+func TestOversizedPublishPreservesQueue(t *testing.T) {
+	c, s, peer := socketPair(t, conf.Mqtt{})
+	topic := "game/world"
+	body := make([]byte, maxBatchBytes-len(topic)+1)
+	_, _, before := WriteStats()
+	if err := c.WriteMsg(topic, []byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteMsg(topic, body); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("client size check: %v", err)
+	}
+	if err := c.queue.WritePack(GetPubPack(0, 0, 0, &topic, body)); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("queue size check: %v", err)
+	}
+	if err := c.WriteMsg(topic, []byte("after")); err != nil {
+		t.Fatal(err)
+	}
+	runWriter(t, c.queue)
+	r := bufio.NewReader(peer)
+	for _, want := range []string{"before", "after"} {
+		p, err := ReadPack(r, 65535)
+		if err != nil || string(p.GetVariable().(*Publish).GetMsg()) != want {
+			t.Fatalf("missing or unexpected publish, want %s: %v", want, err)
+		}
+	}
+	_, _, after := WriteStats()
+	if s.closes.Load() != 0 || c.GetError() != nil || before != after {
+		t.Fatalf("oversized packet treated as slow peer: closes=%d error=%v slow=%d", s.closes.Load(), c.GetError(), after-before)
+	}
+}
+
 func TestWriteDeadlineWithLiveReader(t *testing.T) {
 	c, s, b := socketPair(t, conf.Mqtt{WriteTimeout: 1})
 	// The peer keeps sending heartbeats without reading their replies.
