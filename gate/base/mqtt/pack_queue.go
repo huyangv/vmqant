@@ -31,46 +31,38 @@ import (
 // The connection owns one writer. Producers only append to the next batch,
 // so a blocked TCP/WebSocket write cannot hold up SendBatch or BroadCast.
 type PackQueue struct {
-	conf         conf.Mqtt
-	mu           sync.Mutex
-	pending      []*Pack
-	pendingBytes int
-	ready        chan struct{}
-	writeError   error
-	recover      func(pAndErr *packAndErr) error
-	r            *bufio.Reader
-	w            *bufio.Writer
-	conn         network.Conn
-	alive        atomic.Int32
-	MaxPackSize  int
-	status       atomic.Int32
+	conf        conf.Mqtt
+	mu          sync.Mutex
+	pending     []*Pack
+	ready       chan struct{}
+	writeError  error
+	recover     func(pAndErr *packAndErr) error
+	r           *bufio.Reader
+	w           *bufio.Writer
+	conn        network.Conn
+	alive       atomic.Int32
+	MaxPackSize int
+	status      atomic.Int32
 
 	// Serialize deadline changes only. Never hold this lock across socket I/O.
 	deadlineMu sync.Mutex
 	writing    bool
 }
 
-// Bound both tiny packets and large pushes. Storage grows on demand. One
-// batch can be in the socket writer and one waiting behind it.
-const (
-	maxBatchPackets = 4096
-	maxBatchBytes   = 4 << 20
-)
-
 var (
-	errDisconnected   = errors.New("disconnect")
-	ErrWriteFailed    = errors.New("MQTT write failed")
-	ErrSlowConsumer   = errors.New("MQTT pending write limit exceeded")
-	ErrPacketTooLarge = fmt.Errorf("MQTT publish topic and payload exceed %d bytes", maxBatchBytes)
+	errDisconnected = errors.New("disconnect")
+	ErrWriteFailed  = errors.New("MQTT write failed")
 
 	fullBufferFlushes atomic.Uint64
 	writeFailures     atomic.Uint64
-	slowDisconnects   atomic.Uint64
 )
 
-// WriteStats returns process-wide totals for gateway monitoring.
+// Deprecated: kept for compatibility. A backlog no longer closes the connection.
+var ErrSlowConsumer = errors.New("MQTT pending write limit exceeded")
+
+// WriteStats returns process-wide totals. The legacy slowClients result is always zero.
 func WriteStats() (fullBuffers, failures, slowClients uint64) {
-	return fullBufferFlushes.Load(), writeFailures.Load(), slowDisconnects.Load()
+	return fullBufferFlushes.Load(), writeFailures.Load(), 0
 }
 
 type packAndErr struct {
@@ -174,7 +166,7 @@ func (queue *PackQueue) writeBatch(batch []*Pack) (err error) {
 	if err := queue.setWriting(true); err != nil {
 		return err
 	}
-	for _, pack := range batch {
+	for i, pack := range batch {
 		if !queue.isConnected() {
 			return errDisconnected
 		}
@@ -185,6 +177,8 @@ func (queue *PackQueue) writeBatch(batch []*Pack) (err error) {
 		if err := encodePack(pack, queue.w); err != nil {
 			return err
 		}
+		// bufio has copied or written the bytes. A later write may block.
+		batch[i] = nil
 	}
 	if err := queue.w.Flush(); err != nil {
 		return err
@@ -202,29 +196,46 @@ func (queue *PackQueue) Flusher() {
 			return
 		}
 		batch, queue.pending = queue.pending, batch[:0]
-		queue.pendingBytes = 0
 		queue.mu.Unlock()
 
+		last := packetSummary(batch[len(batch)-1])
 		if err := queue.writeBatch(batch); err != nil {
-			if queue.stop(fmt.Errorf("%w (%d packets, last %s): %w", ErrWriteFailed, len(batch), packetSummary(batch[len(batch)-1]), err)) {
+			if queue.stop(fmt.Errorf("%w (%d packets, last %s): %w", ErrWriteFailed, len(batch), last, err)) {
 				writeFailures.Add(1)
 				queue.closeConn(err)
 			}
 			return
 		}
-		clear(batch)
 	}
 }
 
-func packetSummary(pack *Pack) string {
-	// Diagnostics must also work when the packet itself failed to encode.
+// Keep only the fields needed for diagnostics, without retaining the payload
+// or formatting a string on every successful batch.
+type packetInfo struct {
+	topic   *string
+	size    int
+	msgType byte
+	missing bool
+}
+
+func packetSummary(pack *Pack) packetInfo {
 	if pack == nil {
-		return "nil packet"
+		return packetInfo{missing: true}
 	}
 	if pub, ok := pack.variable.(*Publish); ok && pub != nil && pub.topic_name != nil {
-		return fmt.Sprintf("topic=%.160q bytes=%d", *pub.topic_name, len(pub.msg))
+		return packetInfo{topic: pub.topic_name, size: len(pub.msg)}
 	}
-	return fmt.Sprintf("type=%d", pack.msg_type)
+	return packetInfo{msgType: pack.msg_type}
+}
+
+func (info packetInfo) String() string {
+	if info.missing {
+		return "nil packet"
+	}
+	if info.topic != nil {
+		return fmt.Sprintf("topic=%.160q bytes=%d", *info.topic, info.size)
+	}
+	return fmt.Sprintf("type=%d", info.msgType)
 }
 
 // WritePack transfers ownership of an outbound packet to the writer. No socket
@@ -235,31 +246,13 @@ func (queue *PackQueue) WritePack(pack *Pack) error {
 	if !queue.isConnected() {
 		return errDisconnected
 	}
-	// Validate pointers used for accounting before handing off to the writer.
 	if pack == nil {
 		return errors.New("nil MQTT packet")
 	}
-	size := 0
-	if pub, ok := pack.variable.(*Publish); ok {
-		if pub == nil || pub.topic_name == nil {
-			return errors.New("invalid MQTT publish header")
-		}
-		size = len(*pub.topic_name) + len(pub.msg)
-		if size > maxBatchBytes {
-			return ErrPacketTooLarge
-		}
-	}
-	if len(queue.pending) >= maxBatchPackets || size > maxBatchBytes-queue.pendingBytes {
-		err := fmt.Errorf("%w: %d packets, %d bytes, %s", ErrSlowConsumer, len(queue.pending), queue.pendingBytes, packetSummary(pack))
-		queue.stopLocked(err)
-		slowDisconnects.Add(1)
-		// Closing a WebSocket may itself wait on a stalled writer. Only the
-		// first failing enqueue schedules a close, never one goroutine per push.
-		go queue.closeConn(err)
-		return err
+	if pub, ok := pack.variable.(*Publish); ok && (pub == nil || pub.topic_name == nil) {
+		return errors.New("invalid MQTT publish header")
 	}
 	queue.pending = append(queue.pending, pack)
-	queue.pendingBytes += size
 	if len(queue.pending) == 1 {
 		queue.ready <- struct{}{}
 	}
@@ -301,27 +294,23 @@ loop:
 
 // Closing ready and enqueueing are serialized. Preserve the first error when
 // closing the transport also wakes a reader or a writer with a secondary error.
-func (queue *PackQueue) stopLocked(err error) {
-	queue.status.Store(CLOSED)
-	queue.writeError = err
-	queue.pending = nil
-	close(queue.ready)
-}
-
 func (queue *PackQueue) stop(err error) bool {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 	if !queue.isConnected() {
 		return false
 	}
-	queue.stopLocked(err)
+	queue.status.Store(CLOSED)
+	queue.writeError = err
+	queue.pending = nil
+	close(queue.ready)
 	return true
 }
 
 func (queue *PackQueue) closeConn(cause error) {
 	if queue.conn != nil {
 		// A peer's WebSocket Close frame is reported as EOF. Allow a bounded
-		// reply, but interrupt a failed or overloaded writer immediately.
+		// reply, but interrupt a failed writer immediately.
 		deadline := time.Now()
 		if cause == nil || errors.Is(cause, io.EOF) {
 			deadline = deadline.Add(250 * time.Millisecond)

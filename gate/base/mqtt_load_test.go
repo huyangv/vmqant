@@ -26,10 +26,10 @@ func TestGatewayLoad(t *testing.T) {
 	if os.Getenv("VMQANT_LOAD") != "1" {
 		t.Skip("opt-in loopback load test")
 	}
-	t.Run("control", func(t *testing.T) { runGatewayLoad(t, 0, 300) })
+	t.Run("control", func(t *testing.T) { runGatewayLoad(t, 0, false) })
 	for _, slow := range []int{4, 16} {
-		t.Run(fmt.Sprintf("write-timeout-%d", slow), func(t *testing.T) { runGatewayLoad(t, slow, 1) })
-		t.Run(fmt.Sprintf("backlog-%d", slow), func(t *testing.T) { runGatewayLoad(t, slow, 300) })
+		t.Run(fmt.Sprintf("write-timeout-%d", slow), func(t *testing.T) { runGatewayLoad(t, slow, false) })
+		t.Run(fmt.Sprintf("backlog-%d", slow), func(t *testing.T) { runGatewayLoad(t, slow, true) })
 	}
 }
 
@@ -156,7 +156,7 @@ func measurePeer(conn net.Conn, start time.Time) (m timings) {
 	return
 }
 
-func runGatewayLoad(t *testing.T, slow, timeout int) {
+func runGatewayLoad(t *testing.T, slow int, preload bool) {
 	h := NewGateHandler(nil)
 	var ids []string
 	start := time.Now()
@@ -169,16 +169,23 @@ func runGatewayLoad(t *testing.T, slow, timeout int) {
 		}
 		conn := &stalledConn{socket: server, writing: make(chan struct{})}
 		echo := &echoPeer{}
+		timeout := 300
+		if i < slow {
+			timeout = 1
+		}
 		client := mqtt.NewClient(conf.Mqtt{WriteTimeout: timeout}, echo, bufio.NewReader(server), bufio.NewWriterSize(conn, 2048), conn, 45, 65535)
 		echo.client = client
 		id := fmt.Sprint(i)
 		ids = append(ids, id)
 		h.sessions.Store(id, batchPeer{write: client.WriteMsg})
-		if i < slow && timeout > 1 {
-			// Make the socket busy before measuring the fanout. Leave room in
-			// the application queue so the disconnect happens during the test.
-			if err := client.WriteMsg("game/slow", make([]byte, 1<<20)); err != nil {
-				t.Fatal(err)
+		if i < slow && preload {
+			// Queue a burst before the writer starts. Only a real write timeout
+			// should close a peer that never resumes reading.
+			body := make([]byte, 1<<20)
+			for range 5 {
+				if err := client.WriteMsg("game/slow", body); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		done := make(chan struct{})
@@ -200,7 +207,7 @@ func runGatewayLoad(t *testing.T, slow, timeout int) {
 		})
 		if i >= slow {
 			go func() { results <- measurePeer(peer, start) }()
-		} else if timeout > 1 {
+		} else if preload {
 			select {
 			case <-conn.writing:
 			case <-time.After(2 * time.Second):
@@ -237,11 +244,8 @@ func runGatewayLoad(t *testing.T, slow, timeout int) {
 	for range slow {
 		select {
 		case err := <-stopped:
-			want := mqtt.ErrSlowConsumer
-			if timeout == 1 {
-				want = mqtt.ErrWriteFailed
-			}
-			if !errors.Is(err, want) {
+			var netErr net.Error
+			if !errors.Is(err, mqtt.ErrWriteFailed) || !errors.As(err, &netErr) || !netErr.Timeout() {
 				t.Fatalf("unexpected slow peer exit %v", err)
 			}
 		case <-time.After(4 * time.Second):

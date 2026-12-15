@@ -116,65 +116,65 @@ func TestAccumulatedFullBuffers(t *testing.T) {
 	}
 }
 
-func TestSlowConsumerLimits(t *testing.T) {
-	for _, limit := range []string{"packets", "bytes"} {
-		t.Run(limit, func(t *testing.T) {
-			c, s, b := socketPair(t, conf.Mqtt{})
-			n := maxBatchPackets
-			var data []byte
-			if limit == "bytes" {
-				n = 4
-				data = make([]byte, maxBatchBytes/n-1)
-			}
-			for i := 0; i < n; i++ {
-				if err := c.WriteMsg("x", data); err != nil {
-					t.Fatal(i, err)
+func TestQueuedBurstSurvivesPausedWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		count, size int
+	}{
+		{"packets", 4200, 3},
+		{"bytes", 8, 1 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, peer := socketPair(t, conf.Mqtt{})
+			// Reuse one payload while the writer is paused, beyond the old limits.
+			body := make([]byte, tc.size)
+			for i := range tc.count {
+				body[0], body[1], body[len(body)-1] = byte(i>>8), byte(i), 3
+				if err := c.WriteMsg("x", body); err != nil {
+					t.Fatalf("enqueue %d: %v", i, err)
 				}
 			}
-			if err := c.WriteMsg("x", nil); !errors.Is(err, ErrSlowConsumer) {
-				t.Fatalf("overflow: %v", err)
+			clear(body)
+			if c.queue.w.Buffered() != 0 || len(c.queue.ready) != 1 {
+				t.Fatal("expected one wakeup and no encoding before the writer starts")
 			}
-			if err := c.WriteMsg("x", nil); err == nil {
-				t.Fatal("accepted after overflow")
-			}
-			if _, err := b.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-				t.Fatalf("socket not closed: %v", err)
-			}
-			if s.closes.Load() != 1 || !errors.Is(c.GetError(), ErrSlowConsumer) {
-				t.Fatal("first error must survive connection close")
+			runWriter(t, c.queue)
+			r := bufio.NewReader(peer)
+			for i := range tc.count {
+				p, err := ReadPack(r, tc.size+3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := p.variable.(*Publish).msg
+				if len(got) != tc.size || got[0] != byte(i>>8) || got[1] != byte(i) || got[len(got)-1] != 3 {
+					t.Fatalf("wrong packet at %d", i)
+				}
 			}
 		})
 	}
 }
 
-func TestOversizedPublishPreservesQueue(t *testing.T) {
-	c, s, peer := socketPair(t, conf.Mqtt{})
-	topic := "game/world"
-	body := make([]byte, maxBatchBytes-len(topic)+1)
-	_, _, before := WriteStats()
-	if err := c.WriteMsg(topic, []byte("before")); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.WriteMsg(topic, body); !errors.Is(err, ErrPacketTooLarge) {
-		t.Fatalf("client size check: %v", err)
-	}
-	if err := c.queue.WritePack(GetPubPack(0, 0, 0, &topic, body)); !errors.Is(err, ErrPacketTooLarge) {
-		t.Fatalf("queue size check: %v", err)
-	}
-	if err := c.WriteMsg(topic, []byte("after")); err != nil {
-		t.Fatal(err)
-	}
+func TestMaxPackSizeOnlyAppliesToInbound(t *testing.T) {
+	c, _, peer := socketPair(t, conf.Mqtt{})
 	runWriter(t, c.queue)
-	r := bufio.NewReader(peer)
-	for _, want := range []string{"before", "after"} {
-		p, err := ReadPack(r, 65535)
-		if err != nil || string(p.GetVariable().(*Publish).GetMsg()) != want {
-			t.Fatalf("missing or unexpected publish, want %s: %v", want, err)
-		}
+	const topic = "game/world"
+	// The remaining length includes the topic and its two-byte length.
+	limit := c.queue.MaxPackSize
+	body := bytes.Repeat([]byte{0x55}, limit+1-2-len(topic))
+	if err := c.WriteMsg(topic, body); err != nil {
+		t.Fatal(err)
 	}
-	_, _, after := WriteStats()
-	if s.closes.Load() != 0 || c.GetError() != nil || before != after {
-		t.Fatalf("oversized packet treated as slow peer: closes=%d error=%v slow=%d", s.closes.Load(), c.GetError(), after-before)
+	// A remaining length of 65536 takes three bytes after the first header byte.
+	wire := make([]byte, 4+limit+1)
+	if _, err := io.ReadFull(peer, wire); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPack(bufio.NewReader(bytes.NewReader(wire)), limit); err == nil {
+		t.Fatal("inbound packet above MaxPackSize was accepted")
+	}
+	p, err := ReadPack(bufio.NewReader(bytes.NewReader(wire)), limit+1)
+	if err != nil || !bytes.Equal(p.variable.(*Publish).msg, body) {
+		t.Fatalf("outbound publish did not round-trip: %v", err)
 	}
 }
 

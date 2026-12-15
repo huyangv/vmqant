@@ -2,6 +2,9 @@ package basegate
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -37,7 +40,7 @@ type batchPeer struct {
 
 func (p batchPeer) WriteMsg(route string, data []byte) error { return p.write(route, data) }
 
-func TestOversizedFanoutKeepsHealthyPeers(t *testing.T) {
+func TestLargePublishOverTCPAndWebSocket(t *testing.T) {
 	h := NewGateHandler(nil)
 	readers := make(map[string]*bufio.Reader)
 	for _, id := range []string{"tcp", "ws"} {
@@ -60,22 +63,38 @@ func TestOversizedFanoutKeepsHealthyPeers(t *testing.T) {
 			}
 		})
 	}
-	large := make([]byte, 4<<20)
-	for _, send := range []func([]byte) (int64, string){
-		func(body []byte) (int64, string) { return h.SendBatch(nil, "tcp,ws", "game/world", body) },
-		func(body []byte) (int64, string) { return h.BroadCast(nil, "game/world", body) },
-	} {
-		if n, err := send(large); n != 0 || err != mqtt.ErrPacketTooLarge.Error() {
-			t.Fatalf("oversized: n=%d err=%s", n, err)
+	const topic = "game/world"
+	body := bytes.Repeat([]byte{0x32, 0x00, 0xff, 0x55}, (5<<20)/4)
+	// Check the QoS 0 wire format, including the four-byte remaining length.
+	header := binary.AppendUvarint([]byte{0x30}, uint64(2+len(topic)+len(body)))
+	header = binary.BigEndian.AppendUint16(header, uint16(len(topic)))
+	header = append(header, topic...)
+	got := make([]byte, len(body))
+	for id := range readers {
+		if _, err := h.Send(nil, id, topic, body); err != "" {
+			t.Fatalf("%s Send: %s", id, err)
 		}
-		if n, err := send([]byte("ok")); n != 2 || err != "" {
-			t.Fatalf("follow-up: n=%d err=%s", n, err)
+	}
+	if n, err := h.SendBatch(nil, "tcp,ws", topic, body); n != 2 || err != "" {
+		t.Fatalf("SendBatch: n=%d err=%s", n, err)
+	}
+	if n, err := h.BroadCast(nil, topic, body); n != 2 || err != "" {
+		t.Fatalf("BroadCast: n=%d err=%s", n, err)
+	}
+	for id, r := range readers {
+		if _, err := h.Send(nil, id, topic, []byte("ok")); err != "" {
+			t.Fatalf("%s follow-up: %s", id, err)
 		}
-		for id, r := range readers {
-			p, err := mqtt.ReadPack(r, 65535)
-			if err != nil || string(p.GetVariable().(*mqtt.Publish).GetMsg()) != "ok" {
-				t.Fatalf("%s follow-up: %v", id, err)
+		for _, method := range []string{"Send", "SendBatch", "BroadCast"} {
+			for _, want := range [][]byte{header, body} {
+				if _, err := io.ReadFull(r, got[:len(want)]); err != nil || !bytes.Equal(got[:len(want)], want) {
+					t.Fatalf("%s %s: invalid %d-byte segment: %v", id, method, len(want), err)
+				}
 			}
+		}
+		p, err := mqtt.ReadPack(r, 65535)
+		if err != nil || p.GetType() != mqtt.PUBLISH || string(p.GetVariable().(*mqtt.Publish).GetMsg()) != "ok" {
+			t.Fatalf("%s follow-up: %v", id, err)
 		}
 	}
 }

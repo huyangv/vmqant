@@ -171,9 +171,9 @@ func (age *agent) Run() (err error) {
 	age.connTime = time.Now()
 	age.protocol_ok = true
 	age.gate.GetAgentLearner().Connect(age) //发送连接成功的事件
-	if err := c.Listen_loop(); errors.Is(err, mqtt.ErrWriteFailed) || errors.Is(err, mqtt.ErrSlowConsumer) {
-		full, failed, slow := mqtt.WriteStats()
-		log.Warning("MQTT session=%s closed: %v (full_buffers=%d write_errors=%d slow_clients=%d)", age.session.GetSessionID(), err, full, failed, slow)
+	if err := c.Listen_loop(); errors.Is(err, mqtt.ErrWriteFailed) {
+		full, failed, _ := mqtt.WriteStats()
+		log.Warning("MQTT session=%s closed: %v (full_buffers=%d write_errors=%d)", age.session.GetSessionID(), err, full, failed)
 	}
 	return nil
 }

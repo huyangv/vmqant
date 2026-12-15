@@ -3,6 +3,7 @@ package mqtt
 import (
 	"bufio"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,6 +83,47 @@ func TestFlusherReleasesQueueLockDuringBlockedWrite(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Flusher did not finish after releasing the underlying Write")
+	}
+}
+
+func TestEncodedPacketsReleasedBeforeBlockedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bufSize int
+		encoded int
+	}{
+		{"during-next-packet", 12, 1}, // The first publish fills the buffer exactly.
+		{"during-final-flush", 64, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &flushFailConn{entered: make(chan struct{}), release: make(chan struct{})}
+			queue := NewPackQueue(conf.Mqtt{}, nil, bufio.NewWriterSize(conn, tc.bufSize), conn, nil, 45, 65535)
+			first, next := "a", "game/next"
+			for _, p := range []*Pack{GetPubPack(0, 0, 0, &first, []byte("payload")), GetPubPack(0, 0, 0, &next, []byte("ok"))} {
+				if err := queue.WritePack(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Inspect the writer's actual batch only while Write is blocked.
+			batch := queue.pending
+			done := runWriter(t, queue)
+			defer close(conn.release)
+			select {
+			case <-conn.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("writer never reached the socket")
+			}
+			for i, p := range batch {
+				if (p == nil) != (i < tc.encoded) {
+					t.Errorf("packet %d released=%t after %d encodes", i, p == nil, tc.encoded)
+				}
+			}
+			conn.release <- struct{}{}
+			waitWriter(t, done)
+			if err := queue.GetError(); !errors.Is(err, ErrWriteFailed) || !strings.Contains(err.Error(), `last topic="game/next" bytes=2`) {
+				t.Fatalf("lost write failure diagnostics: %v", err)
+			}
+		})
 	}
 }
 
