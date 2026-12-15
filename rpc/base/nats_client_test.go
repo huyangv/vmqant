@@ -94,7 +94,7 @@ type retryClientTestApp struct {
 	attempts chan time.Time
 }
 
-// Transport 模拟连接池先返回关闭连接，再恢复可用连接；仅由请求循环调用。
+// Transport 模拟连接暂时不可用后恢复，仅由请求循环调用。
 func (a *retryClientTestApp) Transport() *nats.Conn {
 	a.calls++
 	if a.calls > 1 {
@@ -117,7 +117,7 @@ func (c retryClientTestContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-// TestNatsClientResubscribeRetry 验证真实关闭连接后的等待、停止与连接池恢复。
+// TestNatsClientResubscribeRetry 验证真实关闭连接后的等待、停止与重订阅。
 func TestNatsClientResubscribeRetry(t *testing.T) {
 	for _, mode := range []string{"stop", "recover"} {
 		t.Run(mode, func(t *testing.T) {
@@ -164,7 +164,7 @@ func TestNatsClientResubscribeRetry(t *testing.T) {
 					}
 					previous = attempt
 				case <-client.loopDone:
-					t.Fatal("loop exited before connection pool recovered")
+					t.Fatal("loop exited before the transport recovered")
 				case <-time.After(2 * time.Second):
 					t.Fatal("resubscription did not retry")
 				}

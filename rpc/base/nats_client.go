@@ -181,7 +181,7 @@ func (c *NatsClient) on_request_handle() (err error) {
 				replacement, subscribeErr := c.app.Transport().SubscribeSync(c.callbackqueueName)
 				if subscribeErr != nil {
 					log.Error("NatsClient SubscribeSync[2] error with '%v'", subscribeErr)
-					// 重订阅失败后短暂等待，停止可立即取消，保留连接池恢复机会。
+					// 重订阅失败后短暂等待，停止可立即取消。
 					timer := time.NewTimer(100 * time.Millisecond)
 					select {
 					case <-timer.C:
