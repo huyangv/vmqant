@@ -640,14 +640,30 @@ func readInt(r *bufio.Reader, length int) (int, error) {
 	return int(binary.BigEndian.Uint16(buf[:length])), nil
 }
 
-func WritePack(pack *Pack, w *bufio.Writer) error {
-	if err := DelayWritePack(pack, w); err != nil {
+// Recover in the goroutine doing the write. A frame may already be partially
+// encoded, so callers must discard the writer and close the connection.
+func recoverWritePanic(err *error) {
+	if cause := recover(); cause != nil {
+		*err = fmt.Errorf("MQTT write panic: %.160v", cause)
+	}
+}
+
+func WritePack(pack *Pack, w *bufio.Writer) (err error) {
+	defer recoverWritePanic(&err)
+	if err := encodePack(pack, w); err != nil {
 		return err
 	}
 	return w.Flush()
 }
 
 func DelayWritePack(pack *Pack, w *bufio.Writer) (err error) {
+	defer recoverWritePanic(&err)
+	return encodePack(pack, w)
+}
+
+// encodePack requires a recovery boundary in its caller. The async writer
+// installs one per batch, including the final Flush.
+func encodePack(pack *Pack, w *bufio.Writer) (err error) {
 	// Write the fixed header
 	var fixed byte
 	// Byte 1

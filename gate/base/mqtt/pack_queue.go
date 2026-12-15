@@ -168,7 +168,9 @@ func (queue *PackQueue) setWriting(active bool) error {
 	return queue.conn.SetWriteDeadline(time.Now().Add(timeout))
 }
 
-func (queue *PackQueue) writeBatch(batch []*Pack) error {
+func (queue *PackQueue) writeBatch(batch []*Pack) (err error) {
+	// Return panics to Flusher's normal failure path, outside the queue lock.
+	defer recoverWritePanic(&err)
 	if err := queue.setWriting(true); err != nil {
 		return err
 	}
@@ -180,7 +182,7 @@ func (queue *PackQueue) writeBatch(batch []*Pack) error {
 		if queue.w.Available() == 0 {
 			fullBufferFlushes.Add(1)
 		}
-		if err := DelayWritePack(pack, queue.w); err != nil {
+		if err := encodePack(pack, queue.w); err != nil {
 			return err
 		}
 	}
@@ -215,7 +217,11 @@ func (queue *PackQueue) Flusher() {
 }
 
 func packetSummary(pack *Pack) string {
-	if pub, ok := pack.variable.(*Publish); ok {
+	// Diagnostics must also work when the packet itself failed to encode.
+	if pack == nil {
+		return "nil packet"
+	}
+	if pub, ok := pack.variable.(*Publish); ok && pub != nil && pub.topic_name != nil {
 		return fmt.Sprintf("topic=%.160q bytes=%d", *pub.topic_name, len(pub.msg))
 	}
 	return fmt.Sprintf("type=%d", pack.msg_type)
@@ -229,8 +235,15 @@ func (queue *PackQueue) WritePack(pack *Pack) error {
 	if !queue.isConnected() {
 		return errDisconnected
 	}
+	// Validate pointers used for accounting before handing off to the writer.
+	if pack == nil {
+		return errors.New("nil MQTT packet")
+	}
 	size := 0
 	if pub, ok := pack.variable.(*Publish); ok {
+		if pub == nil || pub.topic_name == nil {
+			return errors.New("invalid MQTT publish header")
+		}
 		size = len(*pub.topic_name) + len(pub.msg)
 		if size > maxBatchBytes {
 			return ErrPacketTooLarge
