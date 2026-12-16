@@ -46,15 +46,23 @@ type NatsClient struct {
 }
 
 func NewNatsClient(app module.App, session module.ServerSession) (client *NatsClient, err error) {
+	if app == nil {
+		return nil, nats.ErrInvalidConnection
+	}
 	client = new(NatsClient)
 	client.session = session
 	client.app = app
 	client.callbackqueueName = nats.NewInbox()
+	// 同一连接上先排入 SUB 再允许首次 Publish，避免快速回包早于订阅。
+	subs, err := app.Transport().SubscribeSync(client.callbackqueueName)
+	if err != nil {
+		return nil, err
+	}
 	client.done = make(chan struct{})
 	client.loopDone = make(chan struct{})
 	client.requestContext, client.cancelRequest = context.WithCancel(context.Background())
 	client.isClose.Store(false)
-	go client.on_request_handle()
+	go client.on_request_handle(subs)
 	return client, nil
 }
 
@@ -150,7 +158,7 @@ func (c *NatsClient) CallNR(callInfo *mqrpc.CallInfo) error {
 接收应答信息
 */
 // on_request_handle 独占订阅，停止时取消接收和回调发送。
-func (c *NatsClient) on_request_handle() (err error) {
+func (c *NatsClient) on_request_handle(subs *nats.Subscription) (err error) {
 	defer close(c.loopDone)
 	defer func() {
 		if r := recover(); r != nil {
@@ -159,10 +167,6 @@ func (c *NatsClient) on_request_handle() (err error) {
 			fmt.Fprintf(os.Stderr, "NatsClient panic: %v\n%s", r, buf[:n])
 		}
 	}()
-	subs, err := c.app.Transport().SubscribeSync(c.callbackqueueName)
-	if err != nil {
-		return err
-	}
 	defer func() {
 		if subs != nil {
 			_ = subs.Unsubscribe()

@@ -15,6 +15,7 @@ import (
 	mqrpc "github.com/huyangv/vmqant/rpc"
 	rpcpb "github.com/huyangv/vmqant/rpc/pb"
 	"github.com/nats-io/nats.go"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -94,7 +95,7 @@ type retryClientTestApp struct {
 	attempts chan time.Time
 }
 
-// Transport 模拟连接暂时不可用后恢复，仅由请求循环调用。
+// Transport 模拟连接暂时不可用后恢复。
 func (a *retryClientTestApp) Transport() *nats.Conn {
 	a.calls++
 	if a.calls > 1 {
@@ -132,7 +133,9 @@ func TestNatsClientResubscribeRetry(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			waiting := make(chan struct{}, 8)
 			client := &NatsClient{app: app, callbackqueueName: nats.NewInbox(), done: make(chan struct{}), loopDone: make(chan struct{}), requestContext: retryClientTestContext{Context: ctx, waiting: waiting}, cancelRequest: cancel}
-			go client.on_request_handle()
+			subs, err := app.Transport().SubscribeSync(client.callbackqueueName)
+			require.NoError(t, err)
+			go client.on_request_handle(subs)
 			t.Cleanup(func() { _ = client.Done() })
 			select {
 			case <-waiting:
@@ -215,16 +218,55 @@ func TestNatsClientStop(t *testing.T) {
 	}
 }
 
-// TestNatsClientSubscribeFailure 验证订阅初始化失败后仍能停止。
+// 创建后立即发出首个请求，不等接收协程调度，也不预热回包订阅。
+func TestNatsClientFirstReply(t *testing.T) {
+	conn := testClientConn(t)
+	requests, err := conn.SubscribeSync("test.rpc")
+	require.NoError(t, err)
+	defer requests.Unsubscribe()
+
+	client, err := NewNatsClient(clientTestApp{conn: conn}, clientTestSession{})
+	require.NoError(t, err)
+	defer client.Done()
+	require.Equal(t, 2, conn.NumSubscriptions(), "constructor returned before subscribing to replies")
+
+	callback := make(chan *rpcpb.ResultInfo, 1)
+	info := &mqrpc.CallInfo{RPCInfo: &rpcpb.RPCInfo{Fn: "Set", Cid: "first", Reply: true}}
+	require.NoError(t, client.Call(info, callback))
+	request, err := requests.NextMsg(time.Second)
+	require.NoError(t, err)
+	var rpcInfo rpcpb.RPCInfo
+	require.NoError(t, proto.Unmarshal(request.Data, &rpcInfo))
+	body, err := proto.Marshal(&rpcpb.ResultInfo{Cid: rpcInfo.Cid})
+	require.NoError(t, err)
+	require.NoError(t, conn.Publish(rpcInfo.ReplyTo, body))
+	select {
+	case result := <-callback:
+		require.NotNil(t, result)
+		require.Equal(t, "first", result.Cid)
+	case <-time.After(time.Second):
+		t.Fatal("lost first RPC reply")
+	}
+}
+
+// 初次订阅失败时不能返回一个收不到回包的客户端。
 func TestNatsClientSubscribeFailure(t *testing.T) {
+	client, err := NewNatsClient(nil, nil)
+	require.ErrorIs(t, err, nats.ErrInvalidConnection)
+	require.Nil(t, client)
 	conn := testClientConn(t)
 	conn.Close()
-	client, _ := NewNatsClient(clientTestApp{conn: conn}, clientTestSession{})
-	select {
-	case <-client.loopDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("loop did not exit")
-	}
+	client, err = NewNatsClient(clientTestApp{conn: conn}, clientTestSession{})
+	require.ErrorIs(t, err, nats.ErrConnectionClosed)
+	require.Nil(t, client)
+}
+
+func TestNatsClientPublishFailure(t *testing.T) {
+	_ = log.LogBeego()
+	conn := testClientConn(t)
+	client, err := NewNatsClient(clientTestApp{conn: conn}, clientTestSession{})
+	require.NoError(t, err)
+	conn.Close()
 	info := &mqrpc.CallInfo{RPCInfo: &rpcpb.RPCInfo{Cid: "failed"}}
 	if err := client.Call(info, make(chan *rpcpb.ResultInfo, 1)); err == nil {
 		t.Fatal("closed connection publish succeeded")
@@ -321,8 +363,15 @@ func TestNatsClientConcurrentCallsAndStop(t *testing.T) {
 
 // TestNatsClientRecover 验证恢复分支不依赖可能未初始化的日志器。
 func TestNatsClientRecover(t *testing.T) {
-	client, _ := NewNatsClient(nil, nil)
-	waitClientDone(t, client)
+	// 在接收循环读取 Done 时向已关闭的通知通道发送，触发恢复和订阅清理。
+	conn := testClientConn(t)
+	subs, err := conn.SubscribeSync(nats.NewInbox())
+	require.NoError(t, err)
+	waiting := make(chan struct{})
+	close(waiting)
+	client := &NatsClient{loopDone: make(chan struct{}), requestContext: retryClientTestContext{Context: context.Background(), waiting: waiting}}
+	client.on_request_handle(subs)
+	require.False(t, subs.IsValid())
 	callback := make(chan *rpcpb.ResultInfo)
 	close(callback)
 	client.PushResultToChan(ClinetCallInfo{call: callback}, &rpcpb.ResultInfo{})
