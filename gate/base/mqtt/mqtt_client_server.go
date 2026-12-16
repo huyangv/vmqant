@@ -22,6 +22,8 @@ import (
 	"github.com/huyangv/vmqant/conf"
 	"github.com/huyangv/vmqant/network"
 	"math"
+	"math/bits"
+	"sync"
 	"sync/atomic"
 )
 
@@ -180,11 +182,25 @@ func (c *Client) waitPack(pAndErr *packAndErr) (err error) {
 	return
 }
 
+// Group buffers by bit length so a small push cannot pin a large buffer.
+var publishPools [17]sync.Pool // buckets 1..16 cache payloads below 64 KiB
+
 func (c *Client) WriteMsg(topic string, body []byte) error {
 	if c.isStop.Load() {
 		return fmt.Errorf("connection is closed")
 	}
-	// Callers can reuse their payload as soon as the enqueue returns.
-	pack := GetPubPack(0, 0, c.getOnlineMsgId(), &topic, bytes.Clone(body))
+	// Snapshot before returning. Only the writer can recycle the packet.
+	size := bits.Len(uint(len(body)))
+	if size == 0 || size >= len(publishPools) {
+		return c.queue.WritePack(GetPubPack(0, 0, c.getOnlineMsgId(), &topic, bytes.Clone(body)))
+	}
+	pack, _ := publishPools[size].Get().(*Pack)
+	if pack == nil {
+		pack = GetPubPack(0, 0, 0, nil, nil)
+		pack.poolIndex = uint8(size)
+	}
+	pub := pack.variable.(*Publish)
+	pub.topic_name, pub.mid = &topic, c.getOnlineMsgId()
+	pub.msg = append(pub.msg[:0], body...)
 	return c.queue.WritePack(pack)
 }

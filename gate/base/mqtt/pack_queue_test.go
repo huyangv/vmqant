@@ -95,6 +95,46 @@ func TestExactBufferFillAndPayloadOwnership(t *testing.T) {
 	}
 }
 
+func TestWriteMsgBufferReuse(t *testing.T) {
+	paused, _, slowPeer := socketPair(t, conf.Mqtt{})
+	active, _, fastPeer := socketPair(t, conf.Mqtt{})
+	runWriter(t, active.queue)
+	fast := bufio.NewReader(fastPeer)
+	check := func(r *bufio.Reader, topic string, n int, value byte) {
+		t.Helper()
+		p, err := ReadPack(r, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub := p.variable.(*Publish)
+		if *pub.topic_name != topic || !bytes.Equal(pub.msg, bytes.Repeat([]byte{value}, n)) {
+			t.Fatalf("want %s (%d bytes), got %s (%d bytes)", topic, n, *pub.topic_name, len(pub.msg))
+		}
+	}
+	// Reuse the caller's bytes across connections while one queue stays full.
+	sizes := []int{1023, 512, 900, 1, 0, 32767, 65535, 32768, 32769, 65536, 65537}
+	for i, n := range sizes {
+		body := bytes.Repeat([]byte{byte(i + 1)}, n)
+		if err := paused.WriteMsg(fmt.Sprintf("slow/%d", i), body); err != nil {
+			t.Fatal(err)
+		}
+		for j := range body {
+			body[j] = byte(i + 101)
+		}
+		topic := fmt.Sprintf("fast/%d", i)
+		if err := active.WriteMsg(topic, body); err != nil {
+			t.Fatal(err)
+		}
+		clear(body)
+		check(fast, topic, n, byte(i+101))
+	}
+	runWriter(t, paused.queue)
+	slow := bufio.NewReader(slowPeer)
+	for i, n := range sizes {
+		check(slow, fmt.Sprintf("slow/%d", i), n, byte(i+1))
+	}
+}
+
 func TestAccumulatedFullBuffers(t *testing.T) {
 	c, _, b := socketPair(t, conf.Mqtt{})
 	// 4 header bytes + 1 topic byte + 3 message bytes. Every 256 packets fill the buffer.
@@ -196,6 +236,10 @@ func TestWriteDeadlineWithLiveReader(t *testing.T) {
 			if !errors.Is(err, ErrWriteFailed) || !errors.As(err, &netErr) || !netErr.Timeout() || s.closes.Load() != 1 {
 				t.Fatalf("write timeout: %v closes=%d", err, s.closes.Load())
 			}
+			lastID := c.curr_id.Load()
+			if err := c.WriteMsg("game/late", []byte("late")); err == nil || c.curr_id.Load() != lastID {
+				t.Fatal("stopped listener accepted a push or allocated another message ID")
+			}
 			return
 		case <-deadline:
 			t.Fatal("incoming heartbeats extended a stalled write")
@@ -206,6 +250,37 @@ func TestWriteDeadlineWithLiveReader(t *testing.T) {
 type ignorePackets struct{}
 
 func (ignorePackets) OnRecover(*Pack) {}
+
+func TestQueuedPublishClosedBeforeFlush(t *testing.T) {
+	c, socket, peer := socketPair(t, conf.Mqtt{})
+	if err := c.WriteMsg("game/queued", []byte("pending")); err != nil {
+		t.Fatal(err)
+	}
+	// A buffered wakeup can outlive the queue it refers to.
+	c.queue.Close(io.EOF)
+	waitWriter(t, runWriter(t, c.queue))
+	if c.queue.pending != nil || !errors.Is(c.GetError(), io.EOF) || socket.closes.Load() != 1 {
+		t.Fatalf("pending=%d cause=%v closes=%d", len(c.queue.pending), c.GetError(), socket.closes.Load())
+	}
+	if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected data after close: n=%d err=%v", n, err)
+	}
+}
+
+func TestWriteDeadlineSetupFailure(t *testing.T) {
+	c, socket, _ := socketPair(t, conf.Mqtt{})
+	if err := c.WriteMsg("game/queued", []byte("pending")); err != nil {
+		t.Fatal(err)
+	}
+	// The transport disappears before the writer attempts SetWriteDeadline.
+	if err := socket.netConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitWriter(t, runWriter(t, c.queue))
+	if err := c.GetError(); !errors.Is(err, ErrWriteFailed) || !errors.Is(err, io.ErrClosedPipe) || c.queue.w.Buffered() != 0 {
+		t.Fatalf("cause=%v buffered=%d", err, c.queue.w.Buffered())
+	}
+}
 
 func TestConcurrentSendsAndClose(t *testing.T) {
 	c, s, b := socketPair(t, conf.Mqtt{})

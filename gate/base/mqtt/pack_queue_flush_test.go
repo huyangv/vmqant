@@ -3,6 +3,7 @@ package mqtt
 import (
 	"bufio"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -97,12 +98,13 @@ func TestEncodedPacketsReleasedBeforeBlockedWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &flushFailConn{entered: make(chan struct{}), release: make(chan struct{})}
-			queue := NewPackQueue(conf.Mqtt{}, nil, bufio.NewWriterSize(conn, tc.bufSize), conn, nil, 45, 65535)
-			first, next := "a", "game/next"
-			for _, p := range []*Pack{GetPubPack(0, 0, 0, &first, []byte("payload")), GetPubPack(0, 0, 0, &next, []byte("ok"))} {
-				if err := queue.WritePack(p); err != nil {
-					t.Fatal(err)
-				}
+			c := NewClient(conf.Mqtt{}, nil, nil, bufio.NewWriterSize(conn, tc.bufSize), conn, 45, 65535)
+			queue := c.queue
+			if err := c.WriteMsg("a", []byte("payload")); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.WriteMsg("game/next", []byte("ok")); err != nil {
+				t.Fatal(err)
 			}
 			// Inspect the writer's actual batch only while Write is blocked.
 			batch := queue.pending
@@ -118,12 +120,41 @@ func TestEncodedPacketsReleasedBeforeBlockedWrite(t *testing.T) {
 					t.Errorf("packet %d released=%t after %d encodes", i, p == nil, tc.encoded)
 				}
 			}
+			// Another connection may claim a recycled packet before the flush fails.
+			other := NewClient(conf.Mqtt{}, nil, nil, nil, nil, 45, 65535)
+			if err := other.WriteMsg("game/other", []byte("new")); err != nil {
+				t.Fatal(err)
+			}
 			conn.release <- struct{}{}
 			waitWriter(t, done)
 			if err := queue.GetError(); !errors.Is(err, ErrWriteFailed) || !strings.Contains(err.Error(), `last topic="game/next" bytes=2`) {
 				t.Fatalf("lost write failure diagnostics: %v", err)
 			}
 		})
+	}
+}
+
+// Simulate a successful socket write racing a close by the reader.
+type closeOnWrite struct{ queue *PackQueue }
+
+func (w closeOnWrite) Write(p []byte) (int, error) {
+	w.queue.Close(io.EOF)
+	return len(p), nil
+}
+
+func TestCloseDuringPublishBatch(t *testing.T) {
+	c := NewClient(conf.Mqtt{}, nil, nil, nil, nil, 45, 65535)
+	// The first frame alone must flush before the second frame starts.
+	c.queue.w = bufio.NewWriterSize(closeOnWrite{c.queue}, 8)
+	for _, topic := range []string{"game/first", "game/next"} {
+		if err := c.WriteMsg(topic, []byte("payload")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch := c.queue.pending
+	waitWriter(t, runWriter(t, c.queue))
+	if batch[0] != nil || batch[1] == nil || !errors.Is(c.GetError(), io.EOF) {
+		t.Fatalf("unexpected batch after close: %v, cause=%v", batch, c.GetError())
 	}
 }
 

@@ -179,6 +179,10 @@ func (queue *PackQueue) writeBatch(batch []*Pack) (err error) {
 		}
 		// bufio has copied or written the bytes. A later write may block.
 		batch[i] = nil
+		if pack.poolIndex != 0 {
+			pack.variable.(*Publish).topic_name = nil
+			publishPools[pack.poolIndex].Put(pack)
+		}
 	}
 	if err := queue.w.Flush(); err != nil {
 		return err

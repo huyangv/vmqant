@@ -54,6 +54,7 @@ type Pack struct {
 	dup_flag  byte
 	qos_level byte
 	retain    byte
+	poolIndex uint8 // zero for packets outside the WriteMsg pools
 	// Remaining Length
 	length int
 
