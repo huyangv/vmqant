@@ -121,10 +121,26 @@ func (s *NatsServer) on_request_handle() (err error) {
 	defer recoverRequest()
 	if limits, ok := s.server.module.(NATSRequestLimiter); ok {
 		messages, bytes := limits.NATSRequestPendingLimits()
+		const initialDelay = 100 * time.Millisecond
+		delay := initialDelay
 		for !s.isClose.Load() {
-			if err := s.serveLimited(messages, bytes); err != nil {
+			err := s.serveLimited(messages, bytes)
+			switch err {
+			case nil:
+				delay = initialDelay
+				continue
+			case nats.ErrConnectionClosed, nats.ErrConnectionDraining, nats.ErrInvalidConnection, nats.ErrBadSubscription:
+				// 旧连接已关闭或订阅在设置上限时失效，等待后重新获取连接。
+				log.Warning("NatsServer subscribe %s: %v, retry in %v", s.server.module.GetType(), err, delay)
+			default:
 				log.Error("NatsServer subscribe %s: %v", s.server.module.GetType(), err)
 				return err
+			}
+			select {
+			case <-s.done:
+				return nil
+			case <-time.After(delay):
+				delay = min(delay*2, time.Second)
 			}
 		}
 		return nil

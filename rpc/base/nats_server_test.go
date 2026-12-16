@@ -125,3 +125,83 @@ func TestNATSRequestDefaults(t *testing.T) {
 	require.NotNil(t, server.subs)
 	require.Equal(t, nats.SyncSubscription, server.subs.Type())
 }
+
+// 旧连接关闭后，前两次重订阅仍只能拿到旧连接，第三次才能取得新连接。
+func TestNATSRequestResubscribeRetry(t *testing.T) {
+	for _, mode := range []string{"recover", "stop"} {
+		t.Run(mode, func(t *testing.T) {
+			initial := testClientConn(t)
+			restored, err := nats.Connect(initial.ConnectedUrl(), nats.NoReconnect())
+			require.NoError(t, err)
+			t.Cleanup(restored.Close)
+			app := &retryClientTestApp{
+				App:      requestTestApp{clientTestApp{conn: initial}},
+				initial:  initial,
+				restored: restored,
+				attempts: make(chan time.Time, 8),
+			}
+			limits := limitedRequestModule{messages: 8, bytes: 128}
+			rpc := &RPCServer{app: app, module: limits, functions: make(map[string]*mqrpc.FunctionInfo)}
+			var calls atomic.Int32
+			rpc.Register("ping", func() (interface{}, string) {
+				calls.Add(1)
+				return nil, ""
+			})
+			server, err := NewNatsServer(app, rpc)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = server.Shutdown() })
+			ping, err := proto.Marshal(&rpcpb.RPCInfo{Fn: "ping"})
+			require.NoError(t, err)
+			checkDelivery := func(nc *nats.Conn, want int32) {
+				t.Helper()
+				require.Eventually(t, func() bool { return nc.NumSubscriptions() == 1 }, 2*time.Second, time.Millisecond)
+				require.NoError(t, nc.Flush())
+				require.NoError(t, nc.Publish(server.Addr(), ping))
+				require.Eventually(t, func() bool { return calls.Load() == want }, 2*time.Second, time.Millisecond)
+			}
+			checkDelivery(initial, 1)
+			initial.Close()
+			var previous time.Time
+			for i := range 3 {
+				select {
+				case now := <-app.attempts:
+					if i > 0 {
+						require.GreaterOrEqual(t, now.Sub(previous), time.Duration(i)*100*time.Millisecond)
+					}
+					previous = now
+				case <-server.stopeds:
+					t.Fatal("request loop exited before transport recovery")
+				case <-time.After(2 * time.Second):
+					t.Fatal("request subscription did not retry")
+				}
+				if mode == "stop" && i == 1 {
+					start := time.Now()
+					require.NoError(t, server.Shutdown())
+					require.Less(t, time.Since(start), 150*time.Millisecond)
+					require.Zero(t, restored.NumSubscriptions())
+					return
+				}
+			}
+			checkDelivery(restored, 2)
+			// 通过真实的慢消费回调检查新订阅上的两个上限。
+			slow := make(chan *nats.Subscription, 1)
+			restored.SetErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
+				if err == nats.ErrSlowConsumer {
+					slow <- sub
+				}
+			})
+			require.NoError(t, restored.Publish(server.Addr(), make([]byte, limits.bytes+1)))
+			select {
+			case sub := <-slow:
+				messages, bytes, err := sub.PendingLimits()
+				require.NoError(t, err)
+				require.Equal(t, limits.messages, messages)
+				require.Equal(t, limits.bytes, bytes)
+			case <-time.After(2 * time.Second):
+				t.Fatal("restored subscription did not enforce its byte limit")
+			}
+			require.NoError(t, server.Shutdown())
+			require.Zero(t, restored.NumSubscriptions())
+		})
+	}
+}
