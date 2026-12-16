@@ -28,6 +28,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// NATSRequestLimiter 允许模块独立设置 RPC 请求订阅的最大积压条数和字节数。
+// 未实现此接口的模块沿用共享连接的同步订阅配置。
+type NATSRequestLimiter interface {
+	NATSRequestPendingLimits() (messages, bytes int)
+}
+
 type NatsServer struct {
 	call_chan chan mqrpc.CallInfo
 	addr      string
@@ -112,23 +118,17 @@ func (s *NatsServer) Callback(callinfo *mqrpc.CallInfo) error {
 接收请求信息
 */
 func (s *NatsServer) on_request_handle() (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			var rn = ""
-			switch r.(type) {
-
-			case string:
-				rn = r.(string)
-			case error:
-				rn = r.(error).Error()
+	defer recoverRequest()
+	if limits, ok := s.server.module.(NATSRequestLimiter); ok {
+		messages, bytes := limits.NATSRequestPendingLimits()
+		for !s.isClose.Load() {
+			if err := s.serveLimited(messages, bytes); err != nil {
+				log.Error("NatsServer subscribe %s: %v", s.server.module.GetType(), err)
+				return err
 			}
-			buf := make([]byte, 1024)
-			l := runtime.Stack(buf, false)
-			errstr := string(buf[:l])
-			log.Error("%s\n ----Stack----\n%s", rn, errstr)
-			fmt.Println(errstr)
 		}
-	}()
+		return nil
+	}
 	s.subs, err = s.app.Transport().SubscribeSync(s.addr)
 	if err != nil {
 		return err
@@ -172,23 +172,64 @@ func (s *NatsServer) on_request_handle() (err error) {
 			continue
 		}
 
-		rpcInfo, err := s.Unmarshal(m.Data)
-		if err == nil {
-			callInfo := &mqrpc.CallInfo{
-				RPCInfo: rpcInfo,
-			}
-			callInfo.Props = map[string]interface{}{
-				"reply_to": rpcInfo.ReplyTo,
-			}
-
-			callInfo.Agent = s //设置代理为NatsServer
-
-			s.server.Call(callInfo)
-		} else {
-			fmt.Println("error ", err)
-		}
+		s.handleRequest(m)
 	}
 	return nil
+}
+
+// SubscribeSync 的通道容量由整条连接决定。自定义上限时使用 NATS 的串行回调，
+// 让两个上限只作用于这个请求订阅，保持共享连接和单路 RPC 分发。
+func (s *NatsServer) serveLimited(messages, bytes int) error {
+	sub, err := s.app.Transport().Subscribe(s.addr, func(m *nats.Msg) {
+		defer recoverRequest()
+		if !s.isClose.Load() {
+			s.handleRequest(m)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	closed := make(chan struct{})
+	sub.SetClosedHandler(func(string) { close(closed) })
+	if err := sub.SetPendingLimits(messages, bytes); err != nil {
+		_ = sub.Unsubscribe()
+		return err
+	}
+	slow := sub.StatusChanged(nats.SubscriptionSlowConsumer)
+	for {
+		select {
+		case <-slow:
+			log.Warning("NatsServer error with '%v'", nats.ErrSlowConsumer)
+		case <-closed:
+			return nil
+		case <-s.done:
+			_ = sub.Unsubscribe()
+			<-closed // 等待正在执行的分发退出。
+			return nil
+		}
+	}
+}
+
+func recoverRequest() {
+	if r := recover(); r != nil {
+		buf := make([]byte, 1024)
+		n := runtime.Stack(buf, false)
+		log.Error("%v\n ----Stack----\n%s", r, buf[:n])
+		fmt.Println(string(buf[:n]))
+	}
+}
+
+func (s *NatsServer) handleRequest(m *nats.Msg) {
+	info, err := s.Unmarshal(m.Data)
+	if err != nil {
+		fmt.Println("error ", err)
+		return
+	}
+	s.server.Call(&mqrpc.CallInfo{
+		RPCInfo: info,
+		Props:   map[string]interface{}{"reply_to": info.ReplyTo},
+		Agent:   s,
+	})
 }
 
 func (s *NatsServer) Unmarshal(data []byte) (*rpcpb.RPCInfo, error) {
