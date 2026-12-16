@@ -53,16 +53,12 @@ var (
 	errDisconnected = errors.New("disconnect")
 	ErrWriteFailed  = errors.New("MQTT write failed")
 
-	fullBufferFlushes atomic.Uint64
-	writeFailures     atomic.Uint64
+	writeFailures atomic.Uint64
 )
 
-// Deprecated: kept for compatibility. A backlog no longer closes the connection.
-var ErrSlowConsumer = errors.New("MQTT pending write limit exceeded")
-
-// WriteStats returns process-wide totals. The legacy slowClients result is always zero.
-func WriteStats() (fullBuffers, failures, slowClients uint64) {
-	return fullBufferFlushes.Load(), writeFailures.Load(), 0
+// WriteFailures returns the process-wide count of terminal MQTT write failures.
+func WriteFailures() uint64 {
+	return writeFailures.Load()
 }
 
 type packAndErr struct {
@@ -169,10 +165,6 @@ func (queue *PackQueue) writeBatch(batch []*Pack) (err error) {
 	for i, pack := range batch {
 		if !queue.isConnected() {
 			return errDisconnected
-		}
-		// WriteByte on the next header automatically flushes an exact fill.
-		if queue.w.Available() == 0 {
-			fullBufferFlushes.Add(1)
 		}
 		if err := encodePack(pack, queue.w); err != nil {
 			return err

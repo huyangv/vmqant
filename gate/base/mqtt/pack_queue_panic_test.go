@@ -28,7 +28,7 @@ func TestAsyncEncodingFailureIsConnectionLocal(t *testing.T) {
 	}
 	checkHealthy("before")
 	bad, socket, remote := socketPair(t, conf.Mqtt{})
-	_, failures, slow := WriteStats()
+	failures := WriteFailures()
 	// Inject a mismatched internal header between valid frames in one batch.
 	// The writer must terminate without flushing or retrying the partial batch.
 	invalid := GetConnAckPack(0)
@@ -55,9 +55,9 @@ func TestAsyncEncodingFailureIsConnectionLocal(t *testing.T) {
 		t.Fatalf("post-failure enqueue: %v", err)
 	}
 	bad.queue.Close(io.EOF)
-	_, after, slowAfter := WriteStats()
-	if !errors.Is(bad.GetError(), ErrWriteFailed) || socket.closes.Load() != 1 || after != failures+1 || slowAfter != slow {
-		t.Fatalf("cause=%v closes=%d failures=%d slow=%d", bad.GetError(), socket.closes.Load(), after-failures, slowAfter-slow)
+	after := WriteFailures()
+	if !errors.Is(bad.GetError(), ErrWriteFailed) || socket.closes.Load() != 1 || after != failures+1 {
+		t.Fatalf("cause=%v closes=%d failures=%d", bad.GetError(), socket.closes.Load(), after-failures)
 	}
 	checkHealthy("after")
 	if healthySocket.closes.Load() != 0 || good.GetError() != nil {

@@ -66,7 +66,7 @@ func TestExactBufferFillAndPayloadOwnership(t *testing.T) {
 			}
 			body := bytes.Repeat([]byte{0x55}, n-header)
 			want := bytes.Clone(body)
-			before, _, _ := WriteStats()
+			bufferSize := c.queue.w.Size()
 			// Hold off the writer so the two messages must share a batch.
 			if err := c.WriteMsg(topic, body); err != nil {
 				t.Fatal(err)
@@ -82,14 +82,15 @@ func TestExactBufferFillAndPayloadOwnership(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if i == 0 && n == 2048 {
+					if size := 1 + len(getRemainingLength(p.length)) + p.length; size != bufferSize {
+						t.Fatalf("first frame size = %d, want exact buffer fill of %d", size, bufferSize)
+					}
+				}
 				pub := p.GetVariable().(*Publish)
 				if !bytes.Equal(pub.msg, expected) || (i == 1 && *pub.topic_name != "game/HD_OccupyCell/42") {
 					t.Fatalf("packet %d corrupted", i)
 				}
-			}
-			after, _, _ := WriteStats()
-			if n == 2048 && after == before {
-				t.Fatal("did not exercise full buffer")
 			}
 		})
 	}
